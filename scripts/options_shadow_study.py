@@ -13,8 +13,10 @@ trades, holds no key and places no order.
   snapshot  One cycle, printed: each smile's fit, the venues' ATM vols, and the
             markets furthest from fair with the entries the E1 rules would take.
   report    Once markets have resolved: Brier score of P_Q against the Polymarket
-            mid by horizon, the gap's AR(1) half-life, a Q->P calibration fit, and
-            the E1 rules replayed on the record (taker at the recorded ask with
+            mid by horizon; the gap by book width and by P_Q; how fast the gap
+            closes in tradeable books and which price closes it; a Q->P
+            calibration fit; how often E1 could enter at all; and the E1 rules
+            replayed on the record in variants (taker at the recorded ask with
             fees; maker filled only by a later trade through its price, from the
             Data API) - the evidence for the spec's go/no-go gate.
 
@@ -38,7 +40,7 @@ import signal
 import statistics
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -69,6 +71,8 @@ DEFAULT_COINS = ("BTC", "ETH")
 # more than this is not traded on (a stuck or broken feed, not an edge).
 ANOMALY_VOL = 0.03
 HORIZONS_H = (48, 24, 12, 6, 2)
+# "Tails" for the report's variant: P_Q or 1 - P_Q under this.
+TAIL = 0.15
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -582,13 +586,19 @@ class SimResult:
 
 def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[str, list],
              params: sig.Params, now: float, allow_maker: bool = True, allow_taker: bool = True,
-             min_days: float = 0.0, ev_persist: int = 3) -> SimResult:
+             min_days: float = 0.0, ev_persist: int = 3, at_top_only: bool = False,
+             tail: float = 0.0) -> SimResult:
     """
     The E1 rules replayed in time order on the thinned record. Takers fill at the
     recorded ask, up to its size; makers rest at the E1 price and fill on the first
     later trade through it (maker_filled), are re-priced on a fair-value move
     (needs_requote), and are cancelled at the entry cut-off. Exits as a taker at
     the recorded bid with the fee, or at resolution. Bankroll = the budget.
+
+    at_top_only: a maker bid only where it would be the best bid (best bid + tick
+    with the edge), never resting under the book at fair - edge; one that is
+    outbid is cancelled and may re-enter. tail > 0: enter only where P_Q or 1 - P_Q
+    is under `tail`.
     """
     res = SimResult()
     events: list[tuple[int, str, int]] = []
@@ -656,7 +666,8 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
             fair_now = (pq if r["side"] == "YES" else 1.0 - pq) - sig.vrp_buffer(
                 pq if r["side"] == "YES" else 1.0 - pq, params)
             book = yes_book if r["side"] == "YES" else yes_book.mirrored()
-            if hours_left < params.min_time_to_end_h or "a" in s.fl[i] or sig.needs_requote(
+            outbid = at_top_only and book.bid is not None and r["price"] < book.bid - 1e-9
+            if hours_left < params.min_time_to_end_h or "a" in s.fl[i] or outbid or sig.needs_requote(
                     r["fair"], fair_now, r["price"], book, params):
                 resting.pop(mid)
             else:
@@ -665,8 +676,12 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
         # 3. A new entry.
         if hours_left < params.min_time_to_end_h or hours_left / 24.0 < min_days or "a" in s.fl[i]:
             continue
+        if tail > 0.0 and min(pq, 1.0 - pq) >= tail:
+            continue
         for e in sig.entries(pq, yes_book, fee, params):
             if (e.mode == "maker" and not allow_maker) or (e.mode == "taker" and not allow_taker):
+                continue
+            if e.mode == "maker" and at_top_only and not at_top(e, yes_book):
                 continue
             dirn = sig.direction(m["kind"], e.side, m.get("lo"), m.get("hi"),
                                  s.F[i] or 0.5 * ((m.get("lo") or 0.0) + (m.get("hi") or 0.0)))
@@ -717,29 +732,121 @@ def mark_open(series: dict[str, Series], positions: Iterable[SimPosition]) -> "t
     return cost, at_bid, at_fair
 
 
-def half_life_hours(series: dict[str, Series], lag_s: int = 1800) -> "tuple[float | None, int]":
-    """Pooled AR(1) of the gap mid - P_Q sampled every lag_s: half-life in hours."""
-    xs, ys = [], []
+def at_top(e: sig.Entry, yes: sig.Book) -> bool:
+    """Whether a maker entry would be the best bid on its own side of the book."""
+    book = yes if e.side == "YES" else yes.mirrored()
+    return book.bid is None or e.price >= book.bid + (book.tick or 0.001) - 1e-9
+
+
+def _cents(xs: list) -> "tuple[int, float, float, float]":
+    """(n, mean, median |x|, p90 |x|), in cents."""
+    if not xs:
+        return 0, float("nan"), float("nan"), float("nan")
+    a = np.abs(np.asarray(xs, dtype=float))
+    return (len(xs), 100.0 * float(np.mean(xs)), 100.0 * float(np.median(a)),
+            100.0 * float(np.percentile(a, 90)))
+
+
+PQ_BUCKETS = ((0.0, 0.05), (0.05, 0.2), (0.2, 0.5), (0.5, 0.8), (0.8, 0.95), (0.95, 1.0))
+
+
+def gap_table(series: dict[str, Series], max_spread: float = 0.05) -> "tuple[list, list]":
+    """
+    The gap mid - P_Q by book width, and in books tight enough to trade by P_Q:
+    rows of (label, n, mean, median |gap|, p90 |gap|) in cents. Most of the big
+    gaps sit in wide books, whose mid is no price anyone pays.
+    """
+    by_w: dict[str, list] = defaultdict(list)
+    by_pq: dict[str, list] = defaultdict(list)
     for s in series.values():
-        pts = {}
-        for t, pq, bb, ba in zip(s.t, s.pq, s.bb, s.ba):
+        for pq, bb, ba in zip(s.pq, s.bb, s.ba):
             if bb is None or ba is None:
                 continue
-            pts[t // lag_s] = 0.5 * (bb + ba) - pq
-        for slot, g in pts.items():
-            nxt = pts.get(slot + 1)
-            if nxt is not None:
-                xs.append(g)
-                ys.append(nxt)
-    if len(xs) < 50:
-        return None, len(xs)
-    x, y = np.asarray(xs), np.asarray(ys)
-    x = x - x.mean()
-    y = y - y.mean()
-    phi = float(np.sum(x * y) / np.sum(x * x))
-    if not 0.0 < phi < 1.0:
-        return None, len(xs)
-    return -math.log(2.0) / math.log(phi) * lag_s / 3600.0, len(xs)
+            g, w = 0.5 * (bb + ba) - pq, ba - bb
+            by_w["spread <= 2c" if w <= 0.02 + 1e-9 else "spread 2-5c" if w <= 0.05 + 1e-9
+                 else "spread > 5c"].append(g)
+            if w <= max_spread + 1e-9:
+                lo, hi = next(b for b in PQ_BUCKETS if pq < b[1] or b[1] == 1.0)
+                by_pq[f"P_Q {lo:.2f}-{hi:.2f}"].append(g)
+    w_rows = [(k, *_cents(by_w[k])) for k in ("spread <= 2c", "spread 2-5c", "spread > 5c")]
+    pq_rows = [(k, *_cents(by_pq[k])) for k in (f"P_Q {lo:.2f}-{hi:.2f}" for lo, hi in PQ_BUCKETS)]
+    return w_rows, pq_rows
+
+
+def gap_closure(series: dict[str, Series], horizons_h: Iterable[float] = (1, 3, 6), step: int = 300,
+                max_spread: float = 0.05, min_hours: float = 6.0) -> list[dict]:
+    """
+    How fast the gap g = mid - P_Q closes in books tight enough to trade, and
+    which price closes it. Per horizon H: OLS slopes, on the gap at the start, of
+    the gap's change, the mid's change and P_Q's change over H. A gap slope of -1
+    is a gap closed in H; mid minus P_Q slope equals it. Both prices drift
+    together with time and the underlying, so the mid moving toward P_Q is not
+    convergence by itself: the gap's own change is. Pairs need a tight book at
+    both ends and min_hours left at the end. The half-life assumes geometric
+    decay at that horizon; differing half-lives by horizon mean a fast part (mid
+    noise) and a slow part.
+    """
+    out = []
+    for H in horizons_h:
+        lag = int(round(H * 3600.0 / step))
+        g0, dg, dm, dq = [], [], [], []
+        for s in series.values():
+            idx = {t // step: i for i, t in enumerate(s.t)}
+            for i, t in enumerate(s.t):
+                j = idx.get(t // step + lag)
+                if j is None or None in (s.bb[i], s.ba[i], s.bb[j], s.ba[j]):
+                    continue
+                if max(s.ba[i] - s.bb[i], s.ba[j] - s.bb[j]) > max_spread + 1e-9:
+                    continue
+                if (s.meta["exp"] - s.t[j]) / 3600.0 < min_hours:
+                    continue
+                m0, m1 = 0.5 * (s.bb[i] + s.ba[i]), 0.5 * (s.bb[j] + s.ba[j])
+                g0.append(m0 - s.pq[i])
+                dm.append(m1 - m0)
+                dq.append(s.pq[j] - s.pq[i])
+                dg.append((m1 - s.pq[j]) - (m0 - s.pq[i]))
+        row: dict = {"h": H, "n": len(g0), "gap": None, "mid": None, "pq": None, "half_life_h": None}
+        if len(g0) >= 30 and float(np.var(g0)) > 0.0:
+            x = np.asarray(g0)
+            row["gap"] = float(np.polyfit(x, np.asarray(dg), 1)[0])
+            row["mid"] = float(np.polyfit(x, np.asarray(dm), 1)[0])
+            row["pq"] = float(np.polyfit(x, np.asarray(dq), 1)[0])
+            b = row["gap"]
+            if -1.0 < b < 0.0:
+                row["half_life_h"] = H * math.log(0.5) / math.log(1.0 + b)
+        out.append(row)
+    return out
+
+
+def entry_shares(series: dict[str, Series], params: sig.Params) -> Counter:
+    """
+    For the snapshots E1 may enter (book within max_spread, min_time_to_end_h
+    out, surface not anomalous): the best entry on offer. A maker bid either
+    improves the book (best bid + tick with the edge) or rests under it at
+    fair - edge, filling only if the price comes down to it.
+    """
+    c: Counter = Counter()
+    for s in series.values():
+        tick = float(s.meta.get("tick") or 0.001)
+        fee = float(s.meta.get("fee") or 0.0)
+        for i, t in enumerate(s.t):
+            bb, ba = s.bb[i], s.ba[i]
+            if bb is None or ba is None or ba - bb > params.max_spread + 1e-9:
+                continue
+            if (s.meta["exp"] - t) / 3600.0 < params.min_time_to_end_h or "a" in s.fl[i]:
+                continue
+            c["eligible"] += 1
+            yes = sig.Book(bb, ba, tick=tick)
+            got = sig.entries(s.pq[i], yes, fee, params)
+            if any(e.mode == "taker" for e in got):
+                c["taker"] += 1
+            elif any(e.mode == "maker" and at_top(e, yes) for e in got):
+                c["maker at the best bid"] += 1
+            elif got:
+                c["maker under the bid"] += 1
+            else:
+                c["none"] += 1
+    return c
 
 
 def at_horizon(s: Series, t_target: float, tol: float) -> "int | None":
@@ -752,7 +859,8 @@ def at_horizon(s: Series, t_target: float, tol: float) -> "int | None":
 
 
 def report_text(series: dict[str, Series], cycles: list[dict], outcomes: dict[str, int],
-                sims: dict[str, SimResult], now: float) -> str:
+                sims: dict[str, SimResult], now: float, params: "sig.Params | None" = None,
+                step: int = 300) -> str:
     out = []
     resolved = {k: s for k, s in series.items() if s.meta["cid"] in outcomes}
     days = (max((s.t[-1] for s in series.values()), default=now) -
@@ -781,23 +889,44 @@ def report_text(series: dict[str, Series], cycles: list[dict], outcomes: dict[st
         if pq_l:
             bq, bm = brier(pq_l, y_l), brier(mid_l, y_l)
             out.append(f"   {h:4d} h  {len(y_l):6d}   {bq:9.5f}   {bm:9.5f}   {'yes' if bq < bm else 'no'}")
-    # 2. Gap dynamics.
-    hl, n = half_life_hours(series)
-    gaps = [abs(0.5 * (bb + ba) - pq) for s in series.values()
-            for pq, bb, ba in zip(s.pq, s.bb, s.ba) if bb is not None and ba is not None]
-    if gaps:
-        out.append(f"\n2) |mid - P_Q|: median {statistics.median(gaps):.4f}, "
-                   f"p90 {float(np.percentile(gaps, 90)):.4f}; AR(1) half-life "
-                   f"{'n/a' if hl is None else f'{hl:.1f} h'} ({n} pairs at 30 min)")
-    # 3. Calibration.
+    params = params or sig.Params()
+    # 2. Where the gaps are.
+    w_rows, pq_rows = gap_table(series, params.max_spread)
+    out.append("\n2) Gap = mid - P_Q, in cents (snapshots thinned per market):")
+    out.append("                         n      mean   median|g|   p90|g|")
+    for label, n, mean, med, p90 in w_rows + [("-- tradeable books by P_Q:", 0, 0, 0, 0)] + pq_rows:
+        if label.startswith("--"):
+            out.append(f"   {label}")
+            continue
+        out.append(f"   {label:18} {n:7d}  {mean:+7.2f}   {med:8.2f}  {p90:7.2f}")
+    # 3. Convergence.
+    out.append(f"\n3) Gap closure in tradeable books (spread <= {100 * params.max_spread:g} c, "
+               f">= 6 h left), slopes on the starting gap:")
+    out.append("   horizon       n    gap closed   mid -> P_Q   P_Q -> mid   half-life")
+    for r in gap_closure(series, step=step, max_spread=params.max_spread):
+        if r["gap"] is None:
+            out.append(f"   {r['h']:4g} h  {r['n']:7d}    too few pairs")
+            continue
+        hl = "n/a" if r["half_life_h"] is None else f"{r['half_life_h']:.1f} h"
+        out.append(f"   {r['h']:4g} h  {r['n']:7d}    {-100 * r['gap']:8.1f} %   {-r['mid']:+9.3f}   "
+                   f"{r['pq']:+9.3f}   {hl:>9}")
+    out.append("   (mid -> P_Q +1: the mid alone closes the gap; P_Q -> mid +1: P_Q alone does. "
+               "Same sign: both moved together.)")
+    # 4. Calibration.
     if len(cal_y) >= 30:
         cal = fit_calibration(cal_pq, cal_vrp, cal_y)
-        out.append(f"\n3) Q->P calibration at 24 h ({cal.n} markets): alpha {cal.alpha:+.3f}, "
+        out.append(f"\n4) Q->P calibration at 24 h ({cal.n} markets): alpha {cal.alpha:+.3f}, "
                    f"beta {cal.beta:.3f}, gamma {cal.gamma:+.3f}")
     else:
-        out.append(f"\n3) Q->P calibration: {len(cal_y)} resolved markets at 24 h, 30 needed")
-    # 4. Simulation.
-    out.append("\n4) E1 replayed on the record (bankroll = OPTIONS_BUDGET_USDC):")
+        out.append(f"\n4) Q->P calibration: {len(cal_y)} resolved markets at 24 h, 30 needed")
+    # 5. Entry opportunities.
+    shares = entry_shares(series, params)
+    elig = shares.pop("eligible", 0)
+    if elig:
+        parts = ", ".join(f"{k} {100.0 * v / elig:.1f}%" for k, v in shares.most_common())
+        out.append(f"\n5) Snapshots E1 may enter ({elig}): best entry on offer: {parts}")
+    # 6. Simulation.
+    out.append("\n6) E1 replayed on the record (bankroll = OPTIONS_BUDGET_USDC):")
     out.append("   variant                      n    win%   P&L USDC   per trade   USDC-days   P&L/USDC-day  "
                "makers posted/filled  still open")
     for name, r in sims.items():
@@ -864,6 +993,7 @@ async def report(args) -> None:
             for cid in sorted(need)[:args.max_trade_markets]:
                 first = min(s.t[0] for s in series.values() if s.meta["cid"] == cid)
                 trades[cid] = await fetch_trades(session, cid, first)
+    late = params.with_(min_time_to_end_h=2.0)
     sims = {
         "E1 maker+taker": simulate(series, outcomes, trades, params, now),
         "taker only (band)": simulate(series, outcomes, trades, params, now, allow_maker=False),
@@ -871,8 +1001,14 @@ async def report(args) -> None:
                                          allow_maker=False),
         "maker only": simulate(series, outcomes, trades, params, now, allow_taker=False),
         "E1, >= 1 day out": simulate(series, outcomes, trades, params, now, min_days=1.0),
+        "maker at best bid only": simulate(series, outcomes, trades, params, now, at_top_only=True),
+        "E1, cut-off 2 h": simulate(series, outcomes, trades, late, now),
+        f"E1, tails (P_Q < {TAIL:g})": simulate(series, outcomes, trades, params, now, tail=TAIL),
+        "best bid + tails + 2 h": simulate(series, outcomes, trades, late, now, at_top_only=True, tail=TAIL),
     }
-    print(report_text(series, cycles, outcomes, sims, now))
+    print(report_text(series, cycles, outcomes, sims, now, params, args.step))
+    print("\nThe variants are replays of one record, chosen after seeing its first day: compare them, "
+          "but trust none out of sample.")
 
 
 def _coins(text: str) -> tuple[str, ...]:

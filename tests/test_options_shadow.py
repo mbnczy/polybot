@@ -130,18 +130,87 @@ def test_no_entry_on_an_anomalous_surface_or_too_close_to_the_end():
         assert res.trades == [] and res.maker_posts == 0
 
 
-def test_the_gap_half_life_comes_from_a_pooled_ar1():
-    rnd = random.Random(5)
+def _ar1_market(steps: int, spread: float, drift_with_gap: float, seed: int = 5) -> shadow.Series:
+    """P_Q a bounded random walk; the gap mid - P_Q an AR(1) that loses 20% an hour;
+    both prices also pushed together against the gap's sign, as time and the
+    underlying push them in the record."""
+    rnd = random.Random(seed)
     s = _series([])
-    g = 0.0
-    for i in range(2000):
-        g = 0.5 * g + rnd.gauss(0.0, 0.01)       # phi 0.5 per 30 minutes: half-life 30 minutes
-        s.t.append(int(T0 + i * 1800)); s.pq.append(0.5)                       # noqa: E702
-        s.bb.append(0.5 + g - 0.005); s.ba.append(0.5 + g + 0.005)             # noqa: E702
-    hl, n = shadow.half_life_hours({"m": s})
-    assert n == 1999
-    assert hl == pytest.approx(0.5, abs=0.06)
-    assert shadow.half_life_hours({"m": _series([(T0, 0.5, 0.49, 0.51, "")])}) == (None, 0)
+    s.meta["exp"] = T0 + (steps + 200) * 300.0
+    phi = 0.8 ** (1.0 / 12.0)                    # per 5-minute step
+    pq, g = 0.5, 0.0
+    for i in range(steps):
+        s.t.append(int(T0 + i * 300)); s.pq.append(pq)                                   # noqa: E702
+        mid = pq + g
+        s.bb.append(mid - spread / 2); s.ba.append(mid + spread / 2)                     # noqa: E702
+        s.bs.append(100.0); s.as_.append(100.0); s.fl.append(""); s.F.append(None); s.iv.append(None)  # noqa: E702
+        common = -drift_with_gap * (1.0 if g > 0 else -1.0)
+        pq = min(0.8, max(0.2, pq + rnd.gauss(0.0, 0.003) + common))
+        g = phi * g + rnd.gauss(0.0, 0.004)
+    return s
+
+
+def test_gap_closure_measures_the_gap_not_the_common_drift():
+    s = _ar1_market(5000, 0.01, 0.002)
+    (r,) = shadow.gap_closure({"m": s}, horizons_h=(1,))
+    assert r["n"] == 5000 - 12
+    assert r["gap"] == pytest.approx(-0.2, abs=0.08)           # 20% an hour, as generated
+    assert r["pq"] < -0.05                                      # P_Q moved with the mid, away from it
+    assert r["mid"] - r["pq"] == pytest.approx(r["gap"], abs=1e-9)
+    assert r["half_life_h"] == pytest.approx(math.log(0.5) / math.log(0.8), rel=0.4)
+
+
+def test_gap_closure_ignores_wide_books_and_the_last_hours():
+    wide = _ar1_market(500, 0.10, 0.0)
+    (r,) = shadow.gap_closure({"w": wide}, horizons_h=(1,))
+    assert (r["n"], r["gap"], r["half_life_h"]) == (0, None, None)
+    late = _ar1_market(500, 0.01, 0.0)
+    late.meta["exp"] = T0 + 500 * 300.0 + 3 * H                # the last pairs end under 6 h out
+    (r,) = shadow.gap_closure({"l": late}, horizons_h=(1,))
+    ends_ok = [j for j in range(12, 500) if (late.meta["exp"] - (T0 + 300 * j)) / 3600 >= 6]
+    assert r["n"] == len(ends_ok) == 453                         # 488 pairs, 35 end too late
+
+
+def test_gap_table_splits_by_book_width_and_by_p_q():
+    s = _series([(T0, 0.10, 0.11, 0.12, ""), (T0 + 300, 0.10, 0.08, 0.20, ""), (T0 + 600, 0.60, 0.56, 0.58, "")])
+    w_rows, pq_rows = shadow.gap_table({s.meta["id"]: s})
+    by_w = {r[0]: r for r in w_rows}
+    assert (by_w["spread <= 2c"][1], by_w["spread > 5c"][1]) == (2, 1)
+    assert by_w["spread > 5c"][2] == pytest.approx(4.0)                  # mid 0.14 vs 0.10
+    by_pq = {r[0]: r for r in pq_rows}
+    assert by_pq["P_Q 0.05-0.20"][1:3] == (1, pytest.approx(1.5))        # the wide book left out
+    assert by_pq["P_Q 0.50-0.80"][2] == pytest.approx(-3.0)
+
+
+def test_entry_shares_tell_a_bid_that_improves_the_book_from_one_under_it():
+    s = _series([(T0, 0.45, 0.320, 0.360, ""),          # YES at 0.321 improves the 0.32 bid
+                 (T0 + 300, 0.38, 0.320, 0.360, ""),    # fair - 4 c is under the bid on both sides
+                 (T0 + 600, 0.45, 0.200, 0.360, ""),    # too wide to enter
+                 (EXP - H, 0.45, 0.320, 0.360, "")])    # inside the cut-off
+    assert shadow.entry_shares({s.meta["id"]: s}, sig.Params()) == {
+        "eligible": 2, "maker at the best bid": 1, "maker under the bid": 1}
+
+
+def test_best_bid_only_posts_no_bid_under_the_book():
+    P = sig.Params().with_(budget_usdc=200.0)
+    s = _series([(T0, 0.38, 0.320, 0.360, "")])
+    assert shadow.simulate({s.meta["id"]: s}, {}, {}, P, now=T0 + H).maker_posts == 1
+    assert shadow.simulate({s.meta["id"]: s}, {}, {}, P, now=T0 + H, at_top_only=True).maker_posts == 0
+
+
+def test_best_bid_only_reprices_when_outbid():
+    P = sig.Params().with_(budget_usdc=200.0)
+    s = _series([(T0, 0.45, 0.320, 0.360, ""), (T0 + 300, 0.45, 0.330, 0.360, "")])
+    assert shadow.simulate({s.meta["id"]: s}, {}, {}, P, now=T0 + H, at_top_only=True).maker_posts == 2
+    assert shadow.simulate({s.meta["id"]: s}, {}, {}, P, now=T0 + H).maker_posts == 1   # keeps resting
+
+
+def test_tails_only_skips_the_middle_of_the_ladder():
+    P = sig.Params().with_(budget_usdc=200.0)
+    middle = _series([(T0, 0.45, 0.320, 0.360, "")])
+    assert shadow.simulate({middle.meta["id"]: middle}, {}, {}, P, now=T0 + H, tail=0.15).maker_posts == 0
+    tail = _series([(T0, 0.10, 0.040, 0.060, "")])
+    assert shadow.simulate({tail.meta["id"]: tail}, {}, {}, P, now=T0 + H, tail=0.15).maker_posts == 1
 
 
 def test_vrp_uses_the_latest_realized_vol_before_the_snapshot():
