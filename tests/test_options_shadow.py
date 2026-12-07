@@ -151,3 +151,15 @@ def test_vrp_uses_the_latest_realized_vol_before_the_snapshot():
     assert shadow._vrp_at(s, 1, rv) == pytest.approx(1.2 - 1.1)
     assert shadow._vrp_at(s, 0, {}) == 0.0
     assert math.isfinite(shadow._vrp_at(s, 0, {"BTC": [(int(T0 + H), 1.0)]}))
+
+
+def test_positions_still_held_are_listed_and_marked():
+    P = sig.Params().with_(budget_usdc=200.0)
+    s = _series([(T0, 0.20, 0.080, 0.090, ""), (T0 + 300, 0.25, 0.120, 0.130, "")])
+    res = shadow.simulate({s.meta["id"]: s}, {}, {}, P, now=T0 + H, allow_maker=False)
+    assert res.trades == [] and res.open_end == 1
+    (p,) = res.open_positions
+    cost, at_bid, at_fair = shadow.mark_open({s.meta["id"]: s}, res.open_positions)
+    assert cost == pytest.approx(p.cost * p.shares)
+    assert at_bid == pytest.approx((0.120 - sig.taker_fee(0.120, 0.01)) * p.shares)
+    assert at_fair == pytest.approx(0.25 * p.shares)

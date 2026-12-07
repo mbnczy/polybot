@@ -577,6 +577,7 @@ class SimResult:
     maker_posts: int = 0
     maker_fills: int = 0
     open_end: int = 0
+    open_positions: list = field(default_factory=list)   # SimPosition still held at the end
 
 
 def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[str, list],
@@ -691,8 +692,29 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
             # Held from the record's last look to the settlement.
             res.capital_seconds += p.cost * p.shares * max(0.0, p.expiry - last_t)
             close(p, p.expiry, 1.0 if (y == 1) == (p.side == "YES") else 0.0, "resolution")
+    res.open_positions = list(open_.values())
     res.open_end = len(open_)
     return res
+
+
+def mark_open(series: dict[str, Series], positions: Iterable[SimPosition]) -> "tuple[float, float, float]":
+    """
+    (cost, value if sold at the last recorded bid after the fee, value at the last
+    P_Q) of positions still held, in USDC: what the open book is worth now.
+    """
+    cost = at_bid = at_fair = 0.0
+    for p in positions:
+        s = series[p.mid]
+        fee = float(s.meta.get("fee") or 0.0)
+        i = next((j for j in range(len(s.t) - 1, -1, -1) if s.bb[j] is not None and s.ba[j] is not None), None)
+        cost += p.cost * p.shares
+        if i is None:
+            continue
+        bid = s.bb[i] if p.side == "YES" else 1.0 - s.ba[i]
+        fair = s.pq[i] if p.side == "YES" else 1.0 - s.pq[i]
+        at_bid += (bid - sig.taker_fee(bid, fee)) * p.shares
+        at_fair += fair * p.shares
+    return cost, at_bid, at_fair
 
 
 def half_life_hours(series: dict[str, Series], lag_s: int = 1800) -> "tuple[float | None, int]":
@@ -794,6 +816,10 @@ def report_text(series: dict[str, Series], cycles: list[dict], outcomes: dict[st
             by[k][1] += x["pnl"]
         for k, (cnt, p) in sorted(by.items(), key=lambda kv: kv[1][1]):
             out.append(f"       {' '.join(k):40} {cnt:4d}  {p:+8.2f}")
+        if r.open_positions:
+            cost, at_bid, at_fair = mark_open(series, r.open_positions)
+            out.append(f"       still held: {len(r.open_positions)} positions, cost {cost:.2f}; "
+                       f"worth {at_bid - cost:+.2f} sold at the bid, {at_fair - cost:+.2f} at P_Q")
     return "\n".join(out)
 
 
