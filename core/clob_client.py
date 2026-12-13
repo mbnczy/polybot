@@ -286,6 +286,83 @@ TICK_SIZE_FALLBACK = Decimal(str(TICK_SIZE))
 
 _install_market_meta_cache()
 
+
+# ── Protocol-v2 positions: orders for exchange v3 ─────────────────────────────
+# Markets listed since early December 2026 carry protocol-v2 position ids: the 64
+# bits above the low 40 are zero (the structured ids whose condition ids share a
+# 60-hex prefix). Their orders settle on exchange_v3 and are signed with EIP-712
+# protocol version "3", and their shares are ERC-1155 tokens of the position
+# manager, not of ConditionalTokens. The installed SDK (polymarket-client 0.7.1)
+# signs every order for the standard or neg-risk exchange with version "2", so the
+# CLOB refused each such order with "invalid POLY_1271 signature: signature does
+# not match order hash": 4,462 cross maker posts from 2026-12-11 (the oldest
+# journal line) and the options guard's first bids on 2026-12-13. polymarket-client
+# 0.23.0 signs them as below (resolve_order_exchange_address and the
+# protocol_version create_unsigned_order sets); every other order keeps the SDK's
+# own path. The wallet's exchange_v3 approvals were already on chain (pUSD
+# allowance, position-manager operator; read 2026-12-13).
+_V2_RESERVED_BITS_MASK = ((1 << 64) - 1) << 40
+_POSITION_MANAGER_1155 = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+_V2_PROTOCOL_VERSION = "3"
+
+
+def is_v2_position_id(token_id: Any) -> bool:
+    """Whether a CLOB token id is a protocol-v2 position id (polymarket-client 0.23's rule)."""
+    try:
+        raw = str(token_id).strip()
+        value = int(raw, 16) if raw.lower().startswith("0x") else int(raw)
+    except (TypeError, ValueError):
+        return False
+    return 0 <= value < (1 << 256) and (value & _V2_RESERVED_BITS_MASK) == 0
+
+
+def _install_v2_order_signing() -> bool:
+    """Sign orders on protocol-v2 position ids for exchange_v3, version 3. True when in place."""
+    try:
+        import dataclasses as _dc  # noqa: PLC0415
+
+        from polymarket.clients import secure as _secure  # noqa: PLC0415
+        from polymarket.errors import SigningError  # noqa: PLC0415
+
+        original = _secure.SecureClient._sign_order
+        create_unsigned = _secure.create_unsigned_order
+        typed_data_of = _secure.build_order_typed_data
+        signature_of = _secure.build_order_signature
+        wrap_wallet = _secure.wrap_deposit_wallet_signature
+        create_signed = _secure.create_signed_order
+    except (ImportError, AttributeError) as exc:
+        logger.warning("Protocol-v2 order signing NOT installed (SDK layout changed: %s) — "
+                       "orders on protocol-v2 markets will be refused", exc)
+        return False
+    if getattr(original, "_v2_aware", False):
+        return True
+
+    def _sign_order(self, draft, *, post_only):
+        exchange = getattr(self._ctx.environment_config, "exchange_v3", None)
+        if not exchange or not is_v2_position_id(draft.token_id):
+            return original(self, draft, post_only=post_only)
+        draft = _dc.replace(draft, exchange_address=exchange)
+        unsigned = create_unsigned(draft, wallet=self._ctx.wallet, wallet_type=self._ctx.wallet_type)
+        typed = typed_data_of(unsigned, protocol_version=_V2_PROTOCOL_VERSION)
+        try:
+            signed_message = self._ctx.signer.sign_typed_data(full_message=typed)
+        except Exception as error:  # noqa: BLE001 — the SDK's own wording
+            raise SigningError(f"Failed to sign order: {error}") from error
+        raw_hex = signed_message.signature.hex()
+        signature_hex = raw_hex if raw_hex.startswith("0x") else "0x" + raw_hex
+        final = wrap_wallet(
+            signer=self._ctx.signer.address, signer_type=self._ctx.signer_type,
+            signature=signature_of(unsigned, signature_hex, protocol_version=_V2_PROTOCOL_VERSION))
+        return create_signed(unsigned, final, post_only=post_only)
+
+    _sign_order._v2_aware = True  # type: ignore[attr-defined]
+    _secure.SecureClient._sign_order = _sign_order
+    logger.info("Protocol-v2 order signing installed — exchange_v3, EIP-712 version 3")
+    return True
+
+
+_install_v2_order_signing()
+
 # ── Paper-trade toggle — evaluated once at module load; never changes at runtime
 _PAPER_TRADE: bool = (
     os.environ.get("PAPER_TRADE_MODE", "false").strip().lower() == "true"
@@ -918,9 +995,10 @@ class PolyClient:
         """
         On-chain share balance for a CLOB token — ground truth for "did it fill".
 
-        A Polymarket CLOB token_id IS the ERC-1155 position id on the
-        ConditionalTokens contract, so balanceOf(wallet, token_id) is the
-        authoritative count of shares held.
+        A Polymarket CLOB token_id IS the ERC-1155 position id: on the
+        ConditionalTokens contract, or for protocol-v2 ids (markets listed since
+        December 2026, is_v2_position_id) on the position manager. Its
+        balanceOf(wallet, token_id) is the authoritative count of shares held.
 
         This exists because order status alone cannot answer the question. The
         CLOB returns a null body for any order it no longer tracks, which covers
@@ -932,8 +1010,9 @@ class PolyClient:
         Returns None on failure so callers can fall back rather than guess.
         """
         def _read() -> float:
+            holder = _POSITION_MANAGER_1155 if is_v2_position_id(token_id) else _CTF_ADDRESS_1155
             ctf = self._w3.eth.contract(
-                address=Web3.to_checksum_address(_CTF_ADDRESS_1155),
+                address=Web3.to_checksum_address(holder),
                 abi=_ERC1155_MIN_ABI,
             )
             wallet = Web3.to_checksum_address(self.trading_wallet)
