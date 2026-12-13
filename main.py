@@ -109,6 +109,7 @@ from execution.negrisk_guard import NegRiskBundleGuard             # noqa: E402
 from execution.reconciler import WalletReconciler                 # noqa: E402
 from execution.cross_guard import CrossGuard, min_order_shares                  # noqa: E402
 from execution.reward_quoter import RewardQuoter                   # noqa: E402
+from execution.options_guard import OptionsValueGuard              # noqa: E402
 from execution.pair_guard import MakerPairGuard                    # noqa: E402
 from risk.circuit_breaker import (                                 # noqa: E402
     ArbOrderIntent,
@@ -1013,6 +1014,7 @@ async def heartbeat_loop(
     neg_risk_det:  "NegRiskArbDetector | None" = None,
     cross_guard:   "CrossGuard | None" = None,
     reward_quoter: "RewardQuoter | None" = None,
+    options_guard: "OptionsValueGuard | None" = None,
 ) -> None:
     """
     Refresh metrics every HEARTBEAT_INTERVAL (60 s) and send a Telegram health
@@ -1044,6 +1046,8 @@ async def heartbeat_loop(
                 logger.info("Cross stops | %s", cross_guard.stop_summary())
             if reward_quoter is not None and reward_quoter.summary() != "off":
                 logger.info("Reward quotes | %s", reward_quoter.summary())
+            if options_guard is not None and options_guard.summary() != "off":
+                logger.info("Options | %s", options_guard.summary())
 
             now = time.monotonic()
             if (
@@ -1368,9 +1372,19 @@ async def main() -> None:
     reward_quoter = RewardQuoter(client, breaker, notifier, fee_engine=fee_engine)
     reward_quoter.restore()
 
+    # ── options fair-value guard: bids at the top of the book on the daily
+    #    BTC/ETH price markets where option-implied fair value clears the edge
+    #    (execution/options_guard.py; the smiles come from the shadow service).
+    #    OFF unless OPTIONS_ARB_ENABLED=true. It stays out of markets the cross
+    #    path holds, so the two never trade the same token.
+    options_guard = OptionsValueGuard(client, breaker, notifier, fee_engine=fee_engine,
+                                      exclude_titles=cross_guard.managed_titles)
+    options_guard.restore()
+
     reconciler = WalletReconciler(
         client, breaker, notifier,
-        managed=lambda: cross_guard.managed_titles() | reward_quoter.managed_titles())
+        managed=lambda: (cross_guard.managed_titles() | reward_quoter.managed_titles()
+                         | options_guard.managed_titles()))
 
     # Redemptions are announced to the reconciler so a settlement is never
     # mistaken for an order that escaped supervision.
@@ -1462,13 +1476,15 @@ async def main() -> None:
         asyncio.create_task(reconciler.run(),                                  name="reconciler"),
         asyncio.create_task(cross_guard.run(),                                 name="cross_guard"),
         asyncio.create_task(reward_quoter.run(),                               name="reward_quoter"),
+        asyncio.create_task(options_guard.run(),                               name="options_guard"),
         asyncio.create_task(pair_guard.run(),                                  name="pair_guard"),
         *([asyncio.create_task(negrisk_guard.run(), name="negrisk_guard")]
           if negrisk_guard is not None else []),
         asyncio.create_task(heartbeat_loop(breaker, notifier, feed_registry, client, detector,
                                            neg_risk_det=neg_risk_det,
                                            cross_guard=cross_guard,
-                                           reward_quoter=reward_quoter), name="heartbeat"),
+                                           reward_quoter=reward_quoter,
+                                           options_guard=options_guard), name="heartbeat"),
         asyncio.create_task(telegram_loop(notifier),                           name="telegram"),
         asyncio.create_task(sig_logger.run(),                                  name="sig_logger"),
         asyncio.create_task(metrics_server(),                                  name="metrics"),

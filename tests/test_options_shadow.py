@@ -282,3 +282,28 @@ def test_the_record_can_start_at_a_time(tmp_path):
     assert [c["t"] for c in cycles] == [T0 + day, T0 + day + 600]
     e2 = datetime(2026, 12, 10, 20, tzinfo=timezone.utc).timestamp()
     assert shadow._since(shadow.E2_FIXED) == shadow._since("2026-12-10T21:00+01:00") == e2
+
+
+def test_the_feed_gives_the_live_guard_the_same_prices():
+    import json as _json
+
+    from execution.options_guard import market_from, surface_from
+    from strategy.options_markets import PriceMarket
+    from strategy.options_pricer import SVI, Slice, Surface
+
+    e1, e2 = EXP - 24 * H, EXP
+    surf = Surface("BTC", [Slice(e1, 47100.0, SVI(0.0006, 0.002, -0.3, 0.01, 0.05)),
+                           Slice(e2, 47200.0, SVI(0.0012, 0.003, -0.3, 0.01, 0.06))], 47000.0, T0)
+    pm = PriceMarket(CID, "BTC above 46,000?", "BTC", "above", 46000.0, None, e2, "Y", "N", 0.01, 5.0, 0.01,
+                     True, "s")
+    gone = PriceMarket("0x" + "ee" * 32, "old", "BTC", "above", 46000.0, None, T0 - H, "Y", "N", 0.01, 5.0,
+                       0.01, False, "s")
+    payload = _json.loads(_json.dumps(shadow.feed_payload(T0, {"BTC": surf}, {"BTC": {e2: True, e1: False}},
+                                                          [pm, gone])))
+    row = payload["coins"]["BTC"]
+    assert row["anom"] == [e2] and [m["cid"] for m in payload["markets"]] == [CID]
+    back, m = surface_from("BTC", row), market_from(payload["markets"][0])
+    assert m == pm
+    assert back.prob_above(46000.0, e2) == pytest.approx(surf.prob_above(46000.0, e2), abs=1e-12)
+    assert back.rescaled(47500.0, T0 + 60).prob_above(46000.0, e2) == pytest.approx(
+        surf.rescaled(47500.0, T0 + 60).prob_above(46000.0, e2), abs=1e-12)

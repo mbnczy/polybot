@@ -82,6 +82,9 @@ TAIL = 0.15
 E2_FIXED = "2026-12-10T20:00"
 E2_MIN_DAYS = 1.0
 E2_MAX_PER_EXPIRY = 1
+# What the live guard (execution/options_guard.py) reads, in --data-dir: rewritten
+# whole each cycle, so it never grows.
+FEED_NAME = "feed.json"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -173,6 +176,34 @@ def market_meta(pm: PriceMarket) -> dict:
             "kind": pm.kind, "lo": pm.lo, "hi": pm.hi, "exp": pm.expiry_ts, "yes": pm.yes_token,
             "no": pm.no_token, "tick": pm.tick, "min": pm.min_size, "fee": pm.fee_rate,
             "slug": pm.event_slug}
+
+
+def feed_payload(now: float, surfaces: "dict[str, Surface]", anomalous: "dict[str, dict[float, bool]]",
+                 markets: Iterable[PriceMarket]) -> dict:
+    """
+    What the live guard reads: each coin's smiles with the spot and time they were
+    fitted at, the expiries the cross-venue guard flagged, and the markets in
+    scope. The guard re-prices the smiles at its own fresher spot
+    (Surface.rescaled); the fitting, 20-30 s of CPU a cycle, stays in this process.
+    """
+    return {
+        "t": round(now, 3),
+        "coins": {coin: {"spot": s.spot, "built": s.built_ts,
+                         "slices": [[sl.expiry_ts, sl.forward, *sl.svi.as_tuple()] for sl in s.slices],
+                         "anom": sorted(e for e, bad in anomalous.get(coin, {}).items() if bad)}
+                  for coin, s in surfaces.items()},
+        "markets": [{**market_meta(pm), "neg": pm.neg_risk} for pm in markets if pm.expiry_ts > now],
+    }
+
+
+def write_feed(path: Path, payload: dict) -> None:
+    """Atomically: the guard must never read half a file."""
+    try:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, separators=(",", ":")))
+        tmp.replace(path)
+    except OSError as exc:
+        log.warning("feed %s not written: %s", path, exc)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -323,6 +354,9 @@ class Shadow:
                                        venue_ratio=ratios[coin], previous=self.surfaces.get(coin))
             self.surfaces[coin], self.reports[coin] = surf, reps
             self.anomalous[coin] = anomalies(coin, reps)
+        if self.rec and self.surfaces:
+            write_feed(self.rec.root / FEED_NAME,
+                       feed_payload(now, self.surfaces, self.anomalous, self.markets.values()))
         tops = await self.books([m.yes_token for m in self.markets.values()])
         self.tops = tops
         rows = 0
@@ -763,10 +797,7 @@ def mark_open(series: dict[str, Series], positions: Iterable[SimPosition]) -> "t
     return cost, at_bid, at_fair
 
 
-def at_top(e: sig.Entry, yes: sig.Book) -> bool:
-    """Whether a maker entry would be the best bid on its own side of the book."""
-    book = yes if e.side == "YES" else yes.mirrored()
-    return book.bid is None or e.price >= book.bid + (book.tick or 0.001) - 1e-9
+at_top = sig.at_top
 
 
 def _cents(xs: list) -> "tuple[int, float, float, float]":

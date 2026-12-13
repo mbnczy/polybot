@@ -194,6 +194,18 @@ def entries(p_cal: float, yes: Book, fee_rate: float, params: Params) -> list[En
     return out
 
 
+def at_top(entry: Entry, yes: Book) -> bool:
+    """
+    Whether a maker entry would be the best bid alone on its own side of the book
+    (best bid + tick). The live rule bids only there: a bid resting under the book
+    at fair - edge fills only when the price runs through it. E1, whose bids rest
+    there 95-97% of the time, filled 1 of 5,348 bids in the 2026-12-07..13 replay
+    while they held the caps.
+    """
+    book = yes if entry.side == "YES" else yes.mirrored()
+    return book.bid is None or entry.price >= book.bid + (book.tick or 0.001) - _EPS
+
+
 def kelly_fraction(p_win: float, cost: float) -> float:
     """f* = (p - c) / (1 - c) for a token that costs c and pays 1 with probability p."""
     if not 0.0 < cost < 1.0:
