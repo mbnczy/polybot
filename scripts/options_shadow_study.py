@@ -18,11 +18,12 @@ trades, holds no key and places no order.
             calibration fit; how often E1 could enter at all; and the E1 rules
             replayed on the record in variants (taker at the recorded ask with
             fees; maker filled only by a later trade through its price, from the
-            Data API) - the evidence for the spec's go/no-go gate.
+            Data API) - the evidence for the spec's go/no-go gate. E2 (fixed
+            2026-12-10, see E2_FIXED) is tested by the record after it: --since.
 
     python scripts/options_shadow_study.py run       # data/options_shadow (git-ignored)
     python scripts/options_shadow_study.py snapshot
-    python scripts/options_shadow_study.py report
+    python scripts/options_shadow_study.py report [--since 2026-12-10T20:00]
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ import sys
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -73,6 +75,13 @@ ANOMALY_VOL = 0.03
 HORIZONS_H = (48, 24, 12, 6, 2)
 # "Tails" for the report's variant: P_Q or 1 - P_Q under this.
 TAIL = 0.15
+# E2, fixed after four days of record in which E1 lost on entries 10-12 h before
+# expiry that one BTC rally (2026-12-09) hit together: E1 with entries, resting
+# bids included, only from a day before expiry, and one position or bid per coin
+# and expiry. Only the record after E2_FIXED tests it (report --since).
+E2_FIXED = "2026-12-10T20:00"
+E2_MIN_DAYS = 1.0
+E2_MAX_PER_EXPIRY = 1
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -449,8 +458,10 @@ class Series:
     iv: list = field(default_factory=list)
 
 
-def load_record(data_dir: Path, step: int) -> "tuple[dict[str, Series], list[dict]]":
-    """Snapshots thinned to one per `step` seconds per market, plus the cycle rows."""
+def load_record(data_dir: Path, step: int, since: float = 0.0) -> "tuple[dict[str, Series], list[dict]]":
+    """Snapshots thinned to one per `step` seconds per market, plus the cycle rows;
+    only those from `since` on."""
+    day0 = time.strftime("%Y%m%d", time.gmtime(since)) if since else ""
     meta = {}
     for line in open(data_dir / "markets.jsonl"):
         try:
@@ -461,6 +472,8 @@ def load_record(data_dir: Path, step: int) -> "tuple[dict[str, Series], list[dic
     series: dict[str, Series] = {}
     last: dict[str, int] = {}
     for path in sorted(data_dir.glob("snap-*.jsonl.gz")):
+        if _file_day(path) < day0:
+            continue
         with gzip.open(path, "rt") as f:
             for line in f:
                 try:
@@ -468,7 +481,7 @@ def load_record(data_dir: Path, step: int) -> "tuple[dict[str, Series], list[dic
                 except ValueError:
                     continue
                 mid = r.get("id")
-                if mid not in meta:
+                if mid not in meta or int(r["t"]) < since:
                     continue
                 slot = int(r["t"]) // step
                 if last.get(mid) == slot:
@@ -486,13 +499,22 @@ def load_record(data_dir: Path, step: int) -> "tuple[dict[str, Series], list[dic
                 s.iv.append(r.get("iv"))
     cycles = []
     for path in sorted(data_dir.glob("cycle-*.jsonl.gz")):
+        if _file_day(path) < day0:
+            continue
         with gzip.open(path, "rt") as f:
             for line in f:
                 try:
-                    cycles.append(json.loads(line))
+                    c = json.loads(line)
                 except ValueError:
                     continue
+                if int(c.get("t", 0)) >= since:
+                    cycles.append(c)
     return series, cycles
+
+
+def _file_day(path: Path) -> str:
+    """'20261210' from 'snap-20261210.jsonl.gz'."""
+    return path.name.split("-", 1)[1][:8]
 
 
 async def fetch_outcomes(session: aiohttp.ClientSession, cids: list[str], cache: Path) -> dict[str, int]:
@@ -594,13 +616,19 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
     later trade through it (maker_filled), are re-priced on a fair-value move
     (needs_requote), and are cancelled at the entry cut-off. Exits as a taker at
     the recorded bid with the fee, or at resolution. Bankroll = the budget.
+    Resting bids count against the caps as if filled: fills come together when
+    the price runs through the bids (2026-12-09: three BTC bids on one expiry,
+    each posted while the others were unfilled), so a cap that waits for the
+    fill caps nothing.
 
-    at_top_only: a maker bid only where it would be the best bid (best bid + tick
-    with the edge), never resting under the book at fair - edge; one that is
-    outbid is cancelled and may re-enter. tail > 0: enter only where P_Q or 1 - P_Q
-    is under `tail`.
+    min_days: no entry, and no bid left resting, under that many days before
+    expiry (a fill is an entry). at_top_only: a maker bid only where it would be
+    the best bid (best bid + tick with the edge), never resting under the book
+    at fair - edge; one that is outbid is cancelled and may re-enter. tail > 0:
+    enter only where P_Q or 1 - P_Q is under `tail`.
     """
     res = SimResult()
+    cut_h = max(params.min_time_to_end_h, 24.0 * min_days)
     events: list[tuple[int, str, int]] = []
     for mid, s in series.items():
         for i, t in enumerate(s.t):
@@ -618,7 +646,10 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
         open_.pop(p.mid, None)
 
     def exposures() -> list[sig.Exposure]:
-        return [sig.Exposure(p.coin, p.direction, p.expiry, p.cost * p.shares) for p in open_.values()]
+        held = [sig.Exposure(p.coin, p.direction, p.expiry, p.cost * p.shares) for p in open_.values()]
+        bids = [sig.Exposure(series[k].meta["coin"], r["dir"], series[k].meta["exp"], r["price"] * r["shares"])
+                for k, r in resting.items()]
+        return held + bids
 
     for t, mid, i in events:
         res.capital_seconds += sum(p.cost * p.shares for p in open_.values()) * max(0, t - last_t)
@@ -667,14 +698,14 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
                 pq if r["side"] == "YES" else 1.0 - pq, params)
             book = yes_book if r["side"] == "YES" else yes_book.mirrored()
             outbid = at_top_only and book.bid is not None and r["price"] < book.bid - 1e-9
-            if hours_left < params.min_time_to_end_h or "a" in s.fl[i] or outbid or sig.needs_requote(
+            if hours_left < cut_h or "a" in s.fl[i] or outbid or sig.needs_requote(
                     r["fair"], fair_now, r["price"], book, params):
                 resting.pop(mid)
             else:
                 r["since"] = t
                 continue
         # 3. A new entry.
-        if hours_left < params.min_time_to_end_h or hours_left / 24.0 < min_days or "a" in s.fl[i]:
+        if hours_left < cut_h or "a" in s.fl[i]:
             continue
         if tail > 0.0 and min(pq, 1.0 - pq) >= tail:
             continue
@@ -973,10 +1004,13 @@ def _vrp_at(s: Series, i: int, rv_by_coin: dict) -> float:
 
 async def report(args) -> None:
     data = Path(args.data_dir)
-    series, cycles = load_record(data, args.step)
+    since = _since(args.since) if args.since else 0.0
+    series, cycles = load_record(data, args.step, since)
     if not series:
-        print("no snapshots recorded yet")
+        print("no snapshots recorded yet" + (f" since {args.since}" if since else ""))
         return
+    if since:
+        print(f"The record from {time.strftime('%Y-%m-%d %H:%M', time.gmtime(since))} UTC on only.")
     now = time.time()
     params = sig.Params.from_env()
     async with aiohttp.ClientSession() as session:
@@ -996,6 +1030,9 @@ async def report(args) -> None:
     late = params.with_(min_time_to_end_h=2.0)
     sims = {
         "E1 maker+taker": simulate(series, outcomes, trades, params, now),
+        "E2: >= 1 day, 1 per expiry": simulate(series, outcomes, trades,
+                                               params.with_(max_per_expiry=E2_MAX_PER_EXPIRY), now,
+                                               min_days=E2_MIN_DAYS),
         "taker only (band)": simulate(series, outcomes, trades, params, now, allow_maker=False),
         "taker only (no band)": simulate(series, outcomes, trades, params.with_(taker_band=0.5), now,
                                          allow_maker=False),
@@ -1007,8 +1044,20 @@ async def report(args) -> None:
         "best bid + tails + 2 h": simulate(series, outcomes, trades, late, now, at_top_only=True, tail=TAIL),
     }
     print(report_text(series, cycles, outcomes, sims, now, params, args.step))
-    print("\nThe variants are replays of one record, chosen after seeing its first day: compare them, "
-          "but trust none out of sample.")
+    print("\nThe variants are replays of the record, chosen after seeing it: compare them, but trust none "
+          f"out of sample. E2 was fixed at {E2_FIXED} UTC; only the record after it (--since {E2_FIXED}) "
+          "tests it.")
+
+
+def _since(text: str) -> float:
+    """An ISO time, UTC unless it names a zone, as epoch seconds."""
+    try:
+        d = datetime.fromisoformat(text)
+    except ValueError:
+        raise SystemExit(f"--since: not an ISO time: {text!r}") from None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.timestamp()
 
 
 def _coins(text: str) -> tuple[str, ...]:
@@ -1037,6 +1086,8 @@ def main() -> None:
     p.add_argument("--step", type=int, default=300, help="seconds between snapshots kept per market")
     p.add_argument("--no-maker", action="store_true", help="skip the trade download and the maker replay")
     p.add_argument("--max-trade-markets", type=int, default=400)
+    p.add_argument("--since", help=f"only the record from this time on (UTC unless zoned), e.g. {E2_FIXED}: "
+                                   "E2's test")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if args.cmd == "run":

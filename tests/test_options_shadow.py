@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -232,3 +233,52 @@ def test_positions_still_held_are_listed_and_marked():
     assert cost == pytest.approx(p.cost * p.shares)
     assert at_bid == pytest.approx((0.120 - sig.taker_fee(0.120, 0.01)) * p.shares)
     assert at_fair == pytest.approx(0.25 * p.shares)
+
+
+def _twin(rows, cid: str) -> shadow.Series:
+    """Another market of the same coin and expiry."""
+    s = _series(rows)
+    s.meta.update(cid=cid, id=shadow.short_id(cid))
+    return s
+
+
+def test_resting_bids_count_against_the_per_expiry_cap():
+    P = sig.Params().with_(budget_usdc=200.0)
+    cid2 = "0x" + "ef" * 32
+    rows = [(T0, 0.45, 0.320, 0.360, ""), (T0 + 300, 0.45, 0.320, 0.360, "")]
+    a, b = _series(rows), _twin(rows, cid2)
+    ser = {a.meta["id"]: a, b.meta["id"]: b}
+    trades = {CID: [(T0 + 100, "Yes", 0.30)], cid2: [(T0 + 100, "Yes", 0.30)]}   # one move fills every bid
+    two = shadow.simulate(ser, {}, trades, P, now=T0 + H)
+    assert (two.maker_posts, two.maker_fills, two.open_end) == (2, 2, 2)
+    one = shadow.simulate(ser, {}, trades, P.with_(max_per_expiry=1), now=T0 + H)
+    assert (one.maker_posts, one.maker_fills, one.open_end) == (1, 1, 1)
+
+
+def test_a_day_out_rule_cancels_a_bid_left_resting_inside_the_day():
+    P = sig.Params().with_(budget_usdc=200.0)
+    s = _series([(EXP - 24 * H - 300, 0.45, 0.320, 0.360, ""), (EXP - 24 * H + 300, 0.45, 0.320, 0.360, ""),
+                 (EXP - 19 * H, 0.45, 0.320, 0.360, "")])
+    trades = {CID: [(EXP - 20 * H, "Yes", 0.30)]}
+    assert shadow.simulate({s.meta["id"]: s}, {}, trades, P, now=EXP - 18 * H).maker_fills == 1
+    day = shadow.simulate({s.meta["id"]: s}, {}, trades, P, now=EXP - 18 * H, min_days=1.0)
+    assert (day.maker_posts, day.maker_fills) == (1, 0)
+
+
+def test_the_record_can_start_at_a_time(tmp_path):
+    rec = shadow.Recorder(tmp_path, 0.0)
+    meta = _series([]).meta
+    rec.append_meta([meta])
+    day = 86400
+    for t in (T0, T0 + day, T0 + day + 600):
+        rec.add("snap", {"t": int(t), "id": meta["id"], "pq": 0.4, "bb": 0.30, "ba": 0.32, "bs": 10, "as": 10,
+                         "fl": "", "F": 46000.0, "iv": 1.2})
+        rec.add("cycle", {"t": int(t), "rv": {}})
+    rec.flush()
+    series, cycles = shadow.load_record(tmp_path, 300)
+    assert series[meta["id"]].t == [T0, T0 + day, T0 + day + 600] and len(cycles) == 3
+    series, cycles = shadow.load_record(tmp_path, 300, since=T0 + day)
+    assert series[meta["id"]].t == [T0 + day, T0 + day + 600]
+    assert [c["t"] for c in cycles] == [T0 + day, T0 + day + 600]
+    e2 = datetime(2026, 12, 10, 20, tzinfo=timezone.utc).timestamp()
+    assert shadow._since(shadow.E2_FIXED) == shadow._since("2026-12-10T21:00+01:00") == e2
