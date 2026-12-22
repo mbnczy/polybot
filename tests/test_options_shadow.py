@@ -280,6 +280,8 @@ def test_the_record_can_start_at_a_time(tmp_path):
     series, cycles = shadow.load_record(tmp_path, 300, since=T0 + day)
     assert series[meta["id"]].t == [T0 + day, T0 + day + 600]
     assert [c["t"] for c in cycles] == [T0 + day, T0 + day + 600]
+    series, cycles = shadow.load_record(tmp_path, 300, until=T0 + day)
+    assert series[meta["id"]].t == [T0] and [c["t"] for c in cycles] == [T0]
     e2 = datetime(2026, 12, 10, 20, tzinfo=timezone.utc).timestamp()
     assert shadow._since(shadow.E2_FIXED) == shadow._since("2026-12-10T21:00+01:00") == e2
 
@@ -307,3 +309,30 @@ def test_the_feed_gives_the_live_guard_the_same_prices():
     assert back.prob_above(46000.0, e2) == pytest.approx(surf.prob_above(46000.0, e2), abs=1e-12)
     assert back.rescaled(47500.0, T0 + 60).prob_above(46000.0, e2) == pytest.approx(
         surf.rescaled(47500.0, T0 + 60).prob_above(46000.0, e2), abs=1e-12)
+
+
+def test_without_exits_a_position_is_held_to_its_settlement():
+    P = sig.Params().with_(budget_usdc=200.0)
+    rows = [(T0, 0.20, 0.080, 0.090, ""), (T0 + 300, 0.20, 0.190, 0.200, ""), (T0 + 600, 0.20, 0.190, 0.200, "")]
+    s = _series(rows)
+    (tr,) = shadow.simulate({s.meta["id"]: s}, {CID: 1}, {}, P, now=EXP + H, allow_maker=False).trades
+    assert tr["why"] == "take-profit"
+    (tr,) = shadow.simulate({s.meta["id"]: s}, {CID: 1}, {}, P, now=EXP + H, allow_maker=False,
+                            no_exits=True).trades
+    assert tr["why"] == "resolution" and tr["closed"] == EXP
+
+
+def test_path_stats_give_the_deepest_fall_and_the_worst_day():
+    day = 86400.0
+    trades = [{"pnl": 2.0, "closed": T0}, {"pnl": -1.5, "closed": T0 + 3600},
+              {"pnl": -1.0, "closed": T0 + day}, {"pnl": 0.5, "closed": T0 + day + 60}]
+    dd, worst = shadow.path_stats(trades)
+    assert dd == pytest.approx(-2.5) and worst == pytest.approx(-0.5)
+    assert shadow.path_stats([]) == (0.0, 0.0)
+
+
+def test_every_variant_bids_at_the_top_only():
+    base = shadow.LIVE_2026_12_13
+    for name, (params, kw) in shadow.variant_set(base, base.with_(budget_usdc=47.0)).items():
+        assert kw.get("at_top_only") is True, name
+        assert isinstance(params, sig.Params), name

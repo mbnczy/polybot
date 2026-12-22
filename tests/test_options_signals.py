@@ -128,3 +128,40 @@ def test_near_expiry_certain_tokens_are_held_and_coin_flips_sold():
     assert exit_decision(0.80, 0.05, 0.95, 0.94, fee, 3.0, P) == (False, "hold to resolution")
     assert exit_decision(0.40, 0.05, 0.50, 0.49, fee, 3.0, P) == (True, "coin-flip")
     assert exit_decision(0.40, 0.05, 0.50, 0.40, fee, 3.0, P).exit is False
+
+
+def test_more_maker_ticks_rest_further_ahead_but_keep_the_edge_and_stay_a_maker():
+    book = Book(bid=0.30, ask=0.40, tick=0.01)
+    assert maker_price(0.45, book, 0.04) == pytest.approx(0.31)
+    assert maker_price(0.45, book, 0.04, ticks=5) == pytest.approx(0.35)
+    assert maker_price(0.45, book, 0.04, ticks=50) == pytest.approx(0.39)    # one tick under the ask
+    assert maker_price(0.40, book, 0.04, ticks=50) == pytest.approx(0.36)    # fair - edge
+    yes = Book(bid=0.50, ask=0.55, tick=0.01)                                  # within the 5 c spread gate
+    (e,) = [x for x in entries(0.70, yes, 0.01, P.with_(maker_ticks=3)) if x.side == "YES" and x.mode == "maker"]
+    assert e.price == pytest.approx(0.53)
+
+
+def test_the_end_mode_decides_the_last_hours():
+    fee = 0.01
+    hold, rules = P.with_(end_mode="hold"), P.with_(end_mode="rules")
+    # 3 h out, a coin flip whose bid sits at fair value.
+    assert exit_decision(0.40, 0.05, 0.50, 0.49, fee, 3.0, P) == (True, "coin-flip")
+    assert exit_decision(0.40, 0.05, 0.50, 0.49, fee, 3.0, hold) == (False, "hold to resolution")
+    assert exit_decision(0.40, 0.05, 0.50, 0.49, fee, 3.0, rules) == (True, "take-profit")
+    # Holding keeps even a bid above fair value; the usual rules sell there.
+    assert exit_decision(0.40, 0.05, 0.50, 0.55, fee, 3.0, hold).exit is False
+    assert exit_decision(0.60, 0.05, 0.50, 0.52, fee, 3.0, rules) == (True, "ev-negative")
+    # Before the last hours the mode changes nothing.
+    assert exit_decision(0.40, 0.05, 0.50, 0.49, fee, 30.0, hold) == (True, "take-profit")
+
+
+def test_the_end_mode_and_the_maker_ticks_are_switches(monkeypatch):
+    monkeypatch.setenv("OPTIONS_END_MODE", " Hold ")
+    monkeypatch.setenv("OPTIONS_MAKER_TICKS", "3")
+    p = Params.from_env()
+    assert (p.end_mode, p.maker_ticks) == ("hold", 3)
+    monkeypatch.setenv("OPTIONS_MAKER_TICKS", "0")
+    assert Params.from_env().maker_ticks == 1
+    monkeypatch.setenv("OPTIONS_END_MODE", "sometimes")
+    with pytest.raises(ValueError):
+        Params.from_env()

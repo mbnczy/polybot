@@ -492,10 +492,12 @@ class Series:
     iv: list = field(default_factory=list)
 
 
-def load_record(data_dir: Path, step: int, since: float = 0.0) -> "tuple[dict[str, Series], list[dict]]":
+def load_record(data_dir: Path, step: int, since: float = 0.0,
+                until: float = float("inf")) -> "tuple[dict[str, Series], list[dict]]":
     """Snapshots thinned to one per `step` seconds per market, plus the cycle rows;
-    only those from `since` on."""
+    only those from `since` on and before `until`."""
     day0 = time.strftime("%Y%m%d", time.gmtime(since)) if since else ""
+    day1 = time.strftime("%Y%m%d", time.gmtime(until)) if until < float("inf") else "99999999"
     meta = {}
     for line in open(data_dir / "markets.jsonl"):
         try:
@@ -506,7 +508,7 @@ def load_record(data_dir: Path, step: int, since: float = 0.0) -> "tuple[dict[st
     series: dict[str, Series] = {}
     last: dict[str, int] = {}
     for path in sorted(data_dir.glob("snap-*.jsonl.gz")):
-        if _file_day(path) < day0:
+        if not day0 <= _file_day(path) <= day1:
             continue
         with gzip.open(path, "rt") as f:
             for line in f:
@@ -515,7 +517,7 @@ def load_record(data_dir: Path, step: int, since: float = 0.0) -> "tuple[dict[st
                 except ValueError:
                     continue
                 mid = r.get("id")
-                if mid not in meta or int(r["t"]) < since:
+                if mid not in meta or not since <= int(r["t"]) < until:
                     continue
                 slot = int(r["t"]) // step
                 if last.get(mid) == slot:
@@ -533,7 +535,7 @@ def load_record(data_dir: Path, step: int, since: float = 0.0) -> "tuple[dict[st
                 s.iv.append(r.get("iv"))
     cycles = []
     for path in sorted(data_dir.glob("cycle-*.jsonl.gz")):
-        if _file_day(path) < day0:
+        if not day0 <= _file_day(path) <= day1:
             continue
         with gzip.open(path, "rt") as f:
             for line in f:
@@ -541,7 +543,7 @@ def load_record(data_dir: Path, step: int, since: float = 0.0) -> "tuple[dict[st
                     c = json.loads(line)
                 except ValueError:
                     continue
-                if int(c.get("t", 0)) >= since:
+                if since <= int(c.get("t", 0)) < until:
                     cycles.append(c)
     return series, cycles
 
@@ -643,7 +645,7 @@ class SimResult:
 def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[str, list],
              params: sig.Params, now: float, allow_maker: bool = True, allow_taker: bool = True,
              min_days: float = 0.0, ev_persist: int = 3, at_top_only: bool = False,
-             tail: float = 0.0) -> SimResult:
+             tail: float = 0.0, no_exits: bool = False) -> SimResult:
     """
     The E1 rules replayed in time order on the thinned record. Takers fill at the
     recorded ask, up to its size; makers rest at the E1 price and fill on the first
@@ -659,7 +661,8 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
     expiry (a fill is an entry). at_top_only: a maker bid only where it would be
     the best bid (best bid + tick with the edge), never resting under the book
     at fair - edge; one that is outbid is cancelled and may re-enter. tail > 0:
-    enter only where P_Q or 1 - P_Q is under `tail`.
+    enter only where P_Q or 1 - P_Q is under `tail`. no_exits: every position is
+    held to resolution, the yardstick for the exit rules.
     """
     res = SimResult()
     cut_h = max(params.min_time_to_end_h, 24.0 * min_days)
@@ -705,6 +708,8 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
         yes_book = sig.Book(bb, ba, s.bs[i], s.as_[i], float(m.get("tick") or 0.001))
         # 1. An open position: exit?
         p = open_.get(mid)
+        if p is not None and no_exits:
+            continue
         if p is not None:
             p_win = pq if p.side == "YES" else 1.0 - pq
             bid = bb if p.side == "YES" else 1.0 - ba
@@ -1080,6 +1085,168 @@ async def report(args) -> None:
           "tests it.")
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# Variants of the live rules, replayed side by side
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# The live guard as it ran from 2026-12-13 (polybot .env.switches): best bid only,
+# 20 USDC, Kelly 0.5, 10 a position, 10 a coin and direction, 2 a coin and expiry.
+LIVE_2026_12_13 = sig.Params(kelly_fraction=0.5, budget_usdc=20.0, max_pos_usdc=10.0,
+                             max_underlying_usdc=10.0, max_per_expiry=2)
+
+
+def variant_set(base: sig.Params, full: sig.Params) -> "dict[str, tuple[sig.Params, dict]]":
+    """name -> (params, extra simulate arguments), every one bidding at the top only."""
+    top = {"at_top_only": True}
+    return {
+        "live 12-13":                 (base, top),
+        "end: hold to resolution":    (base.with_(end_mode="hold"), top),
+        "end: usual exits":           (base.with_(end_mode="rules"), top),
+        "no take-profit":             (base.with_(exit_capture=99.0), top),
+        "no take-profit, end hold":   (base.with_(exit_capture=99.0, end_mode="hold"), top),
+        "take-profit at 100%":        (base.with_(exit_capture=1.0), top),
+        "no exits at all":            (base, {**top, "no_exits": True}),
+        "maker edge 3c":              (base.with_(min_edge_maker=0.03), top),
+        "maker edge 5c":              (base.with_(min_edge_maker=0.05), top),
+        "maker +5 ticks":             (base.with_(maker_ticks=5), top),
+        "maker +10 ticks":            (base.with_(maker_ticks=10), top),
+        "maker at the edge floor":    (base.with_(maker_ticks=1000), top),
+        "taker 4c":                   (base.with_(min_edge_taker=0.04), top),
+        "taker 3c":                   (base.with_(min_edge_taker=0.03), top),
+        "taker 5c anywhere":          (base.with_(taker_band=0.5), top),
+        "taker 4c anywhere":          (base.with_(taker_band=0.5, min_edge_taker=0.04), top),
+        "full budget":                (full, top),
+        "full budget, end hold":      (full.with_(end_mode="hold"), top),
+        "full, end usual exits":      (full.with_(end_mode="rules"), top),
+        "full, no take-profit":       (full.with_(exit_capture=99.0), top),
+        "full, maker edge 3c":        (full.with_(min_edge_maker=0.03), top),
+        "full, maker edge 5c":        (full.with_(min_edge_maker=0.05), top),
+        "full, Kelly 0.35":           (full.with_(kelly_fraction=0.35), top),
+        "full, 1 per expiry":         (full.with_(max_per_expiry=1), top),
+        "full, 15 a direction":       (full.with_(max_underlying_usdc=15.0), top),
+        "full, 10 a position":        (full.with_(max_pos_usdc=10.0), top),
+        "full, 10 a position, 5c":    (full.with_(max_pos_usdc=10.0, min_edge_maker=0.05), top),
+        "full, 10 a position, 6c":    (full.with_(max_pos_usdc=10.0, min_edge_maker=0.06), top),
+        "full, 10 a position, 5c, hold": (full.with_(max_pos_usdc=10.0, min_edge_maker=0.05,
+                                                     end_mode="hold"), top),
+    }
+
+
+def path_stats(trades: list[dict]) -> "tuple[float, float]":
+    """(deepest fall of the cumulative P&L from its high, worst UTC day), by close time."""
+    peak = cum = 0.0
+    dd = 0.0
+    by_day: dict[str, float] = defaultdict(float)
+    for x in sorted(trades, key=lambda x: x["closed"]):
+        cum += x["pnl"]
+        peak = max(peak, cum)
+        dd = min(dd, cum - peak)
+        by_day[time.strftime("%m-%d", time.gmtime(x["closed"]))] += x["pnl"]
+    return dd, min(by_day.values(), default=0.0)
+
+
+def variants_text(label: str, sims: "dict[str, SimResult]", series: dict[str, Series]) -> str:
+    out = [f"\n{label}",
+           "   variant                     n  win%    P&L  per trade  max fall  worst day  "
+           "maker posts/fills  takers  open (cost, at bid)"]
+    for name, r in sims.items():
+        pnl = sum(x["pnl"] for x in r.trades)
+        n = len(r.trades)
+        wins = sum(1 for x in r.trades if x["pnl"] > 0)
+        dd, worst = path_stats(r.trades)
+        takers = sum(1 for x in r.trades if x["mode"] == "taker")
+        held = ""
+        if r.open_positions:
+            cost, at_bid, _ = mark_open(series, r.open_positions)
+            held = f"{len(r.open_positions)} ({cost:.2f}, {at_bid - cost:+.2f})"
+        out.append(f"   {name:26} {n:4d} {100.0 * wins / n if n else 0:5.1f} {pnl:+7.2f}  {pnl / n if n else 0:+8.3f}"
+                   f"  {dd:+8.2f}  {worst:+9.2f}  {r.maker_posts:6d}/{r.maker_fills:<5d}  {takers:6d}  {held}")
+        why = defaultdict(lambda: [0, 0.0])
+        for x in r.trades:
+            why[x["why"]][0] += 1
+            why[x["why"]][1] += x["pnl"]
+        out.append("       " + ", ".join(f"{k} {c} {p:+.2f}" for k, (c, p) in
+                                          sorted(why.items(), key=lambda kv: kv[1][1])))
+    return "\n".join(out)
+
+
+async def cached_trades(session: aiohttp.ClientSession, cid: str, first: float, last_exp: float,
+                        cache: Path) -> list[tuple[float, str, float]]:
+    """fetch_trades, kept on disk once the market has ended so a rerun reads no API."""
+    path = cache / f"{cid}.json.gz"
+    if path.exists():
+        try:
+            with gzip.open(path, "rt") as f:
+                row = json.load(f)
+            fresh = row.get("complete") or float(row.get("t", 0)) >= time.time() - 600
+            if fresh and float(row.get("since", float("inf"))) <= first:
+                return [tuple(x) for x in row["trades"]]
+        except (OSError, ValueError, KeyError):
+            pass
+    got = await fetch_trades(session, cid, first)
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        with gzip.open(path, "wt") as f:
+            json.dump({"t": time.time(), "since": first, "complete": last_exp < time.time() - 3600,
+                       "trades": got}, f)
+    except OSError as exc:
+        log.warning("trade cache %s: %s", path, exc)
+    return got
+
+
+async def variants(args) -> None:
+    """Every variant of variant_set on each part of the record, split at --split."""
+    data = Path(args.data_dir)
+    base = LIVE_2026_12_13.with_(budget_usdc=args.budget) if args.budget else LIVE_2026_12_13
+    full = LIVE_2026_12_13.with_(budget_usdc=args.full_budget, max_pos_usdc=args.full_max_pos,
+                                 max_underlying_usdc=args.full_max_underlying)
+    chosen = variant_set(base, full)
+    if args.only:
+        names = [n.strip() for n in args.only.split(";") if n.strip()]
+        chosen = {n: chosen[n] for n in names if n in chosen}
+    bounds = [0.0] + [_since(x) for x in (args.split or "").split(",") if x.strip()] + [float("inf")]
+    if args.part:
+        k = int(args.part) - 1
+        bounds = bounds[k:k + 2]
+    probe = base.with_(min_edge_maker=min(0.03, base.min_edge_maker), maker_ticks=1000)
+    for lo, hi in zip(bounds, bounds[1:]):
+        series, _ = load_record(data, args.step, lo, hi)
+        if not series:
+            continue
+        now = time.time()
+        async with aiohttp.ClientSession() as session:
+            expired = [s.meta["cid"] for s in series.values() if s.meta["exp"] < now - 3600]
+            outcomes = await fetch_outcomes(session, expired, data / "outcomes.json")
+            need = sorted({s.meta["cid"] for s in series.values()
+                           if any(e.mode == "maker"
+                                  for pq, bb, ba in zip(s.pq[::3], s.bb[::3], s.ba[::3])
+                                  if bb is not None and ba is not None
+                                  for e in sig.entries(pq, sig.Book(bb, ba), s.meta.get("fee") or 0.0, probe))})
+            span = {}
+            for s in series.values():
+                c = s.meta["cid"]
+                a, b = span.get(c, (s.t[0], s.meta["exp"]))
+                span[c] = (min(a, s.t[0]), max(b, s.meta["exp"]))
+            sem = asyncio.Semaphore(4)
+
+            async def one(cid: str) -> tuple[str, list]:
+                async with sem:
+                    return cid, await cached_trades(session, cid, span[cid][0], span[cid][1],
+                                                    data / "trades")
+            trades = dict(await asyncio.gather(*(one(c) for c in need)))
+        t0 = min(s.t[0] for s in series.values())
+        t1 = max(s.t[-1] for s in series.values())
+        sims = {}
+        for name, (p, kw) in chosen.items():
+            sims[name] = simulate(series, outcomes, trades, p, now, **kw)
+            log.info("%s: %d trades", name, len(sims[name].trades))
+        label = (f"Record {time.strftime('%m-%d %H:%M', time.gmtime(t0))} .. "
+                 f"{time.strftime('%m-%d %H:%M', time.gmtime(t1))} UTC: {len(series)} markets, "
+                 f"{len(outcomes)} outcomes known, trades of {len(trades)} markets")
+        print(variants_text(label, sims, series), flush=True)
+        del series, trades, sims
+
+
 def _since(text: str) -> float:
     """An ISO time, UTC unless it names a zone, as epoch seconds."""
     try:
@@ -1119,12 +1286,24 @@ def main() -> None:
     p.add_argument("--max-trade-markets", type=int, default=400)
     p.add_argument("--since", help=f"only the record from this time on (UTC unless zoned), e.g. {E2_FIXED}: "
                                    "E2's test")
+    v = sub.add_parser("variants", help="the live rules and their variants, side by side, per part of the record")
+    v.add_argument("--data-dir", default="data/options_shadow")
+    v.add_argument("--step", type=int, default=300)
+    v.add_argument("--split", default="", help="comma-separated ISO times the record is cut at")
+    v.add_argument("--part", default="", help="only this part (1 = before the first cut)")
+    v.add_argument("--only", default="", help="semicolon-separated variant names")
+    v.add_argument("--budget", type=float, default=0.0, help="the base variants' budget (default 20)")
+    v.add_argument("--full-budget", type=float, default=47.0)
+    v.add_argument("--full-max-pos", type=float, default=15.0)
+    v.add_argument("--full-max-underlying", type=float, default=25.0)
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if args.cmd == "run":
         asyncio.run(run(args))
     elif args.cmd == "snapshot":
         asyncio.run(snapshot(args))
+    elif args.cmd == "variants":
+        asyncio.run(variants(args))
     else:
         asyncio.run(report(args))
 

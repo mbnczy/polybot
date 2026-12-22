@@ -93,6 +93,13 @@ OPTIONS_MAX_LOSS_USDC: float = _num("OPTIONS_MAX_LOSS_USDC", 6.0)
 OPTIONS_EV_PERSIST_S: float = _num("OPTIONS_EV_PERSIST_S", 600.0)
 OPTIONS_REENTRY_S: float = _num("OPTIONS_REENTRY_S", 600.0)
 OPTIONS_RESOLVE_AFTER_S: float = _num("OPTIONS_RESOLVE_AFTER_S", 600.0)
+# The bankroll from the wallet: its free collateral plus what this guard holds at
+# cost, less a reserve, never above OPTIONS_BUDGET_USDC. Kelly sizes against it,
+# so the stakes grow with a winning wallet and shrink with a losing one.
+OPTIONS_BUDGET_FROM_WALLET: bool = _flag("OPTIONS_BUDGET_FROM_WALLET", False)
+OPTIONS_CASH_RESERVE_USDC: float = _num("OPTIONS_CASH_RESERVE_USDC", 1.0)
+_CASH_TTL_S = 300.0
+_CASH_SETTLE_S = 60.0          # after a trade, the wallet is read again once it has settled
 
 _GAMMA_URL = "https://gamma-api.polymarket.com/markets"
 _SHARE_EPS = 0.005
@@ -303,6 +310,7 @@ class OptionsValueGuard:
         state_path: "str | None" = None,
         coins:    "Iterable[str] | None" = None,
         max_loss: "float | None" = None,
+        budget_from_wallet: "bool | None" = None,
         exclude_titles: "Callable[[], set[str]] | None" = None,
         fetch_spot: "Callable[[Iterable[str]], Awaitable[dict[str, float]]]" = fetch_spot,
         fetch_info: "Callable[[str], Awaitable[dict | None]]" = fetch_market_info,
@@ -319,6 +327,10 @@ class OptionsValueGuard:
         self._path = Path(state_path or OPTIONS_STATE_PATH)
         self._coins = tuple(coins or OPTIONS_COINS)
         self._max_loss = OPTIONS_MAX_LOSS_USDC if max_loss is None else max_loss
+        self._from_wallet = OPTIONS_BUDGET_FROM_WALLET if budget_from_wallet is None else budget_from_wallet
+        self._cash: "float | None" = None           # the wallet's collateral, last read
+        self._cash_at = 0.0
+        self._cash_held = 0.0                       # the shares held at cost when it was read
         self._exclude = exclude_titles
         self._fetch_spot = fetch_spot
         self._fetch_info = fetch_info
@@ -346,12 +358,16 @@ class OptionsValueGuard:
         self._next_resolve: dict[str, float] = {}
         self._fresh: tuple = ()
         logger.info(
-            "OptionsGuard init | %s | budget %.2f USDC, Kelly %.2f, position %.2f, coin+direction %.2f, "
-            "%d per coin+expiry | maker edge %.3f, taker %.3f | stop at -%.2f | feed %s",
+            "OptionsGuard init | %s | budget %s, Kelly %.2f, position %.2f, coin+direction %.2f, "
+            "%d per coin+expiry | maker edge %.3f at +%d tick(s), taker %.3f within %.2f | take-profit %.2f, "
+            "last %.0f h: %s | stop at -%.2f | feed %s",
             "TRADING" if self._enabled and not self._dry_run else "DRY RUN" if self._enabled else "off",
-            self._p.budget_usdc, self._p.kelly_fraction, self._p.max_pos_usdc, self._p.max_underlying_usdc,
-            self._p.max_per_expiry, self._p.min_edge_maker, self._p.min_edge_taker, self._max_loss,
-            self._feed_path,
+            (f"the wallet up to {self._p.budget_usdc:.2f} USDC, {OPTIONS_CASH_RESERVE_USDC:.2f} kept"
+             if self._from_wallet else f"{self._p.budget_usdc:.2f} USDC"),
+            self._p.kelly_fraction, self._p.max_pos_usdc, self._p.max_underlying_usdc,
+            self._p.max_per_expiry, self._p.min_edge_maker, self._p.maker_ticks, self._p.min_edge_taker,
+            self._p.taker_band, self._p.exit_capture, self._p.min_time_to_end_h, self._p.end_mode,
+            self._max_loss, self._feed_path,
         )
 
     # ── state ─────────────────────────────────────────────────────────────────
@@ -413,6 +429,37 @@ class OptionsValueGuard:
         return (sum(p.cost for p in self._positions.values())
                 + sum(b.price * b.shares for b in self._bids.values()))
 
+    def bankroll(self) -> float:
+        """
+        What Kelly sizes against and the budget cap allows. From the wallet: its
+        collateral (resting bids are still in it) plus the shares this guard held
+        at cost at that reading, less the reserve, capped by OPTIONS_BUDGET_USDC;
+        0 until the wallet was read. Both halves come from one moment, so a fill
+        the chain has not settled yet is never counted twice.
+        """
+        if not self._from_wallet:
+            return self._p.budget_usdc
+        if self._cash is None:
+            return 0.0
+        return max(0.0, min(self._p.budget_usdc, self._cash + self._cash_held - OPTIONS_CASH_RESERVE_USDC))
+
+    async def _read_cash(self, now: float) -> None:
+        if not self._from_wallet or (self._cash is not None and now - self._cash_at < _CASH_TTL_S):
+            return
+        read = getattr(self._client, "collateral_balance", None)
+        try:
+            cash = await read() if callable(read) else None
+        except Exception as exc:  # noqa: BLE001 — the last reading stands
+            logger.warning("OptionsGuard | wallet read failed: %s", exc)
+            return
+        if cash is not None:
+            self._cash, self._cash_at = float(cash), now
+            self._cash_held = sum(p.cost for p in self._positions.values())
+
+    def _wallet_moved(self, now: float) -> None:
+        """Shares were bought, sold or settled: the wallet is read again once that has settled."""
+        self._cash_at = min(self._cash_at, now - _CASH_TTL_S + _CASH_SETTLE_S)
+
     def result(self) -> float:
         """Realised result plus the shares held, marked at the bid (at cost when no bid was read)."""
         held = sum(p.shares * self._marks[p.cid] - p.cost if p.cid in self._marks else 0.0
@@ -427,7 +474,7 @@ class OptionsValueGuard:
         age = time.time() - float(self._feed.get("t") or 0.0) if self._feed else None
         return (f"{state} | feed {'none' if age is None else f'{age:.0f}s old'}, fresh {','.join(self._fresh) or 'none'}"
                 f" | {len(self._positions)} position(s), {len(self._bids)} bid(s) | in use "
-                f"{self.committed():.2f} of {self._p.budget_usdc:.2f} USDC | result {self.result():+.4f} "
+                f"{self.committed():.2f} of {self.bankroll():.2f} USDC | result {self.result():+.4f} "
                 f"(realised {self._realised:+.4f})")
 
     # ── loop ──────────────────────────────────────────────────────────────────
@@ -474,6 +521,7 @@ class OptionsValueGuard:
             await self._exits(now, surfaces, books)
             touched = await self._keep_bids(now, surfaces, books)
             if not self._stopped:
+                await self._read_cash(now)
                 await self._enter(now, markets, surfaces, books, touched)
             await self._check_stop(now)
         finally:
@@ -615,6 +663,7 @@ class OptionsValueGuard:
             if b.shares < _SHARE_EPS:
                 del self._bids[cid]
                 self._orders[oid]["retired"] = now
+        self._wallet_moved(now)
         logger.info("OptionsGuard | bid filled: bought %.2f %s @ %.3f | %s", shares, row["side"], price,
                     p.title[:60])
         await self._say(f"📈 OPTIONS — bought {shares:.2f} {row['side']} @ {price:.3f} (maker)\n  {p.title[:64]}")
@@ -676,6 +725,7 @@ class OptionsValueGuard:
         p.cost -= basis
         p.shares -= sold
         p.realised += realised
+        self._wallet_moved(now)
         logger.info("OptionsGuard | sold %.2f %s for %.4f (fee %.4f), %+.4f USDC — %s | %s",
                     sold, p.side, proceeds, fee, realised, why, p.title[:56])
         await self._say(f"📉 OPTIONS — sold {sold:.2f} {p.side} @ {proceeds / sold:.3f}, {realised:+.4f} USDC "
@@ -695,6 +745,7 @@ class OptionsValueGuard:
             pay = y if p.side == "YES" else 1.0 - y
             realised = round(p.shares * pay - p.cost, 6)
             p.realised += realised
+            self._wallet_moved(now)
             logger.info("OptionsGuard | settled %.2f %s at %.2f: %+.4f USDC | %s", p.shares, p.side, pay,
                         realised, p.title[:56])
             await self._say(f"🏁 OPTIONS — settled {p.shares:.2f} {p.side} at {pay:.2f}, {realised:+.4f} USDC\n"
@@ -762,6 +813,10 @@ class OptionsValueGuard:
 
     async def _enter(self, now: float, markets: dict, surfaces: dict, books: dict, skip: set) -> None:
         excluded = self._exclude() if self._exclude else set()
+        bank = self.bankroll()
+        params = self._p.with_(budget_usdc=bank)
+        if bank <= 0.0:
+            return
         for cid, meta in markets.items():
             if cid in self._positions or cid in self._bids or cid in skip or now < self._cooldown.get(cid, 0.0):
                 continue
@@ -779,8 +834,8 @@ class OptionsValueGuard:
                     continue
                 fwd = surf.forward(pm.expiry_ts) or 0.5 * ((pm.lo or 0.0) + (pm.hi or 0.0))
                 dirn = sig.direction(pm.kind, e.side, pm.lo, pm.hi, fwd)
-                room = sig.room_usdc(self._exposures(), pm.coin, dirn, pm.expiry_ts, self._p)
-                shares = sig.size_shares(e, self._p.budget_usdc, self._p, room)
+                room = sig.room_usdc(self._exposures(), pm.coin, dirn, pm.expiry_ts, params)
+                shares = sig.size_shares(e, bank, params, room)
                 if e.mode == "taker":
                     avail = yes.ask_size if e.side == "YES" else yes.bid_size
                     shares = min(shares, math.floor(avail * 100.0) / 100.0)
@@ -856,6 +911,7 @@ class OptionsValueGuard:
         if bought <= _SHARE_EPS:
             return False
         cost = spent + bought * sig.taker_fee(spent / bought, pm.fee_rate)
+        self._wallet_moved(now)
         self._positions[pm.condition_id] = Position(
             cid=pm.condition_id, title=pm.question, coin=pm.coin, side=e.side, token=token, shares=bought,
             cost=cost, edge=e.edge, opened=now, expiry=pm.expiry_ts, dirn=dirn, mode="taker", meta=meta)

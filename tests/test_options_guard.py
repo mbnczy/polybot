@@ -115,7 +115,8 @@ class Notifier:
         self.sent.append((kind, text))
 
 
-def _guard(tmp_path, client, feed, *, params=PARAMS, dry_run=False, outcome=None, max_loss=6.0):
+def _guard(tmp_path, client, feed, *, params=PARAMS, dry_run=False, outcome=None, max_loss=6.0,
+           from_wallet=False):
     async def spot(coins):
         return {"BTC": SPOT}
 
@@ -128,7 +129,8 @@ def _guard(tmp_path, client, feed, *, params=PARAMS, dry_run=False, outcome=None
 
     return og.OptionsValueGuard(client, Breaker(), Notifier(), enabled=True, dry_run=dry_run, params=params,
                                 feed_path=str(feed), state_path=str(tmp_path / "state.json"), coins=("BTC",),
-                                max_loss=max_loss, fetch_spot=spot, fetch_info=info, fetch_outcome=settle)
+                                max_loss=max_loss, budget_from_wallet=from_wallet, fetch_spot=spot,
+                                fetch_info=info, fetch_outcome=settle)
 
 
 def _setup(tmp_path, *metas, books=None):
@@ -291,3 +293,56 @@ def test_venues_that_disagree_or_a_jumped_spot_keep_it_out(tmp_path):
     feed = _write_feed(tmp_path / "feed.json", [_meta(CID_A, K93)], spot=SPOT * 1.03)
     run(_guard(tmp_path, client, feed).poll_once(now=NOW + 30))
     assert client.posted == []
+
+
+class WalletClient(FakeClient):
+    def __init__(self, books: dict, cash):
+        super().__init__(books)
+        self.cash = cash
+        self.reads = 0
+
+    async def collateral_balance(self):
+        self.reads += 1
+        return self.cash
+
+
+def test_from_the_wallet_kelly_sizes_on_its_cash_less_the_reserve(tmp_path):
+    feed = _write_feed(tmp_path / "feed.json", [_meta(CID_A, K93)])
+    client = WalletClient({"Y": _raw(0.80, 0.83)}, cash=31.0)
+    g = _guard(tmp_path, client, feed, params=PARAMS.with_(budget_usdc=100.0), from_wallet=True)
+    run(g.poll_once(now=NOW + 30))
+    assert g.bankroll() == pytest.approx(31.0 - og.OPTIONS_CASH_RESERVE_USDC)
+    # Kelly 0.5 on edge 0.925 - 0.81 is 30.3% of the bankroll: 9.08 USDC on 30, under the 10 USDC cap.
+    ((_, _, price, size, _),) = client.posted
+    assert price == pytest.approx(0.81) and size == pytest.approx(0.3026 * 30.0 / 0.81, abs=0.03)
+    assert "of 30.00 USDC" in g.summary()
+
+
+def test_the_budget_caps_the_wallet_and_no_reading_means_no_bid(tmp_path):
+    feed = _write_feed(tmp_path / "feed.json", [_meta(CID_A, K93)])
+    capped = _guard(tmp_path, WalletClient({"Y": _raw(0.80, 0.83)}, cash=500.0), feed,
+                    params=PARAMS.with_(budget_usdc=20.0), from_wallet=True)
+    run(capped.poll_once(now=NOW + 30))
+    assert capped.bankroll() == 20.0
+    blind = WalletClient({"Y": _raw(0.80, 0.83)}, cash=None)
+    g = _guard(tmp_path, blind, feed, params=PARAMS.with_(budget_usdc=100.0), from_wallet=True)
+    run(g.poll_once(now=NOW + 30))
+    assert g.bankroll() == 0.0 and blind.posted == [] and blind.reads == 1
+
+
+def test_after_a_fill_the_wallet_is_read_again_once_it_has_settled(tmp_path):
+    feed = _write_feed(tmp_path / "feed.json", [_meta(CID_A, K93)])
+    client = WalletClient({"Y": _raw(0.80, 0.83)}, cash=31.0)
+    g = _guard(tmp_path, client, feed, params=PARAMS.with_(budget_usdc=100.0), from_wallet=True)
+    run(g.poll_once(now=NOW + 30))
+    size = client.posted[0][3]
+    client.fills.append({"order": "o1", "trade": "t1", "shares": size, "price": 0.81, "ts": NOW + 40})
+    run(g.poll_once(now=NOW + 45))
+    # The chain may not have settled the fill: the cash read before it and the
+    # shares held then still make the bankroll; the fill is not counted twice.
+    assert client.reads == 1 and len(g._positions) == 1 and g.bankroll() == pytest.approx(30.0)
+    client.cash = 31.0 - 0.81 * size
+    run(g.poll_once(now=NOW + 45 + og._CASH_SETTLE_S - 5))
+    assert client.reads == 1
+    run(g.poll_once(now=NOW + 45 + og._CASH_SETTLE_S + 5))
+    assert client.reads == 2 and g.bankroll() == pytest.approx(30.0)

@@ -41,6 +41,10 @@ def _env(name: str, default: float) -> float:
         return float(default)
 
 
+# What a position does inside the last min_time_to_end_h (exit_decision).
+END_MODES = ("coinflip", "hold", "rules")
+
+
 @dataclass(frozen=True)
 class Params:
     """The E1 knobs, named as the spec's OPTIONS_* switches."""
@@ -56,16 +60,23 @@ class Params:
     max_underlying_usdc: float = 20.0   # OPTIONS_MAX_UNDERLYING_USDC, per coin and direction
     max_per_expiry:     int = 2         # OPTIONS_MAX_PER_EXPIRY, positions per coin and expiry
     min_time_to_end_h:  float = 6.0     # OPTIONS_MIN_TIME_TO_END_H: no new entry closer than this
-    exit_capture:       float = 0.65    # OPTIONS_EXIT_CAPTURE
+    exit_capture:       float = 0.65    # OPTIONS_EXIT_CAPTURE; 99 = no take-profit, fair value reached still sells
     requote_move:       float = 0.005   # OPTIONS_REQUOTE_MOVE: fair-value move that re-prices a resting order
     coinflip_give:      float = 0.02    # near expiry, give up at most this much of fair value to get out
     min_shares:         float = 5.0     # the exchange's minimum limit order
     min_taker_usdc:     float = 1.0     # the exchange's minimum marketable BUY
+    end_mode:           str = "coinflip"  # OPTIONS_END_MODE, inside min_time_to_end_h: see exit_decision
+    maker_ticks:        int = 1         # OPTIONS_MAKER_TICKS: a maker bid this many ticks over the best bid
 
     @classmethod
     def from_env(cls) -> "Params":
         d = cls()
+        end_mode = os.environ.get("OPTIONS_END_MODE", d.end_mode).strip().lower() or d.end_mode
+        if end_mode not in END_MODES:
+            raise ValueError(f"OPTIONS_END_MODE={end_mode!r}: one of {', '.join(END_MODES)}")
         return cls(
+            end_mode=end_mode,
+            maker_ticks=max(1, int(_env("OPTIONS_MAKER_TICKS", d.maker_ticks))),
             min_edge_maker=_env("OPTIONS_MIN_EDGE_MAKER", d.min_edge_maker),
             min_edge_taker=_env("OPTIONS_MIN_EDGE_TAKER", d.min_edge_taker),
             taker_band=_env("OPTIONS_TAKER_BAND", d.taker_band),
@@ -133,16 +144,17 @@ def _floor_tick(x: float, tick: float) -> float:
     return math.floor(x / tick + 1e-9) * tick
 
 
-def maker_price(fair: float, book: Book, min_edge: float) -> "float | None":
+def maker_price(fair: float, book: Book, min_edge: float, ticks: int = 1) -> "float | None":
     """
     The bid to rest for a token worth `fair` (buffer already taken off):
-    min(best bid + tick, fair - min_edge), never at or above the best ask, on the
-    tick grid. None when no price both clears the edge and stays a maker.
+    min(best bid + ticks x tick, fair - min_edge), never at or above the best ask,
+    on the tick grid. None when no price both clears the edge and stays a maker.
+    More ticks rest further ahead of the next bidder, for that much less edge.
     """
     tick = book.tick or 0.001
     target = fair - min_edge
     if book.bid is not None:
-        target = min(target, book.bid + tick)
+        target = min(target, book.bid + max(1, ticks) * tick)
     if book.ask is not None:
         target = min(target, book.ask - tick)
     price = round(_floor_tick(target, tick), 6)
@@ -185,7 +197,7 @@ def entries(p_cal: float, yes: Book, fee_rate: float, params: Params) -> list[En
             edge = fair - cost
             if in_band and edge >= params.min_edge_taker - _EPS:
                 out.append(Entry(side, "taker", book.ask, cost, p_win, edge))
-        px = maker_price(fair, book, params.min_edge_maker)
+        px = maker_price(fair, book, params.min_edge_maker, params.maker_ticks)
         if px is not None:
             edge = fair - px
             if edge >= params.min_edge_maker - _EPS:
@@ -316,12 +328,16 @@ def exit_decision(entry_cost: float, entry_edge: float, p_win_now: float,
       coin-flip     within min_time_to_end_h, a token still between 0.08 and 0.92
                     is sold if that gives up at most coinflip_give of fair value;
                     near-certain ones are held to resolution.
+    Inside min_time_to_end_h the end_mode decides: "coinflip" as above, "hold"
+    holds everything to resolution, "rules" keeps the exits of the hours before.
     """
     if bid_now is None or bid_now <= 0.0:
         return ExitCall(False, "no bid")
     proceeds = bid_now - taker_fee(bid_now, fee_rate)
     gain = proceeds - entry_cost
-    if hours_left < params.min_time_to_end_h:
+    if hours_left < params.min_time_to_end_h and params.end_mode == "hold":
+        return ExitCall(False, "hold to resolution")
+    if hours_left < params.min_time_to_end_h and params.end_mode == "coinflip":
         if p_win_now >= 0.92 or p_win_now <= 0.08:
             return ExitCall(False, "hold to resolution")
         if proceeds >= p_win_now - params.coinflip_give:
