@@ -15,6 +15,7 @@ import json
 import pytest
 
 import execution.cross_guard as cg
+import risk.circuit_breaker as cb
 from execution.cross_guard import evaluate_maker, maker_entry, maker_price
 from tests.test_cross_guard import NOW, _book, _Client, _guard, _imp
 
@@ -131,6 +132,19 @@ async def test_enabled_it_rests_both_bids_and_remembers_them(tmp_path, monkeypat
     await g.poll_once()
     assert len(client.maker_orders) == 2
     assert "resting 1" in g.stop_summary()
+
+
+@pytest.mark.asyncio
+async def test_a_daily_loss_pause_takes_the_resting_pair_down(tmp_path, monkeypatch):
+    g, client, breaker, _ = _maker_guard(tmp_path, monkeypatch)
+    await g.poll_once()
+    assert client.cancelled == []
+    monkeypatch.setattr(cb, "DAILY_LOSS_ACTION", "pause")
+    monkeypatch.setattr(cb, "DAILY_LOSS_LIMIT", -1.0)
+    breaker.book_pnl(-1.5)
+    await g.poll_once()
+    assert client.cancelled == ["m1", "m2"] and g._attempts == {}
+    assert breaker.status_dict()["cross_open"] == 0
 
 
 @pytest.mark.asyncio

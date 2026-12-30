@@ -172,7 +172,7 @@ See [`.env.example`](.env.example) for the full list. Key variables:
 
 | Rule | Limit | Action |
 |------|-------|--------|
-| Daily loss | −$250 USDC | Hard halt (exception) |
+| Daily loss | −$250 USDC | Hard halt (exception), or 24 h without new positions with `DAILY_LOSS_ACTION=pause` |
 | Session drawdown | −15 % of starting balance | Block new orders |
 | Open positions | 5 pairs max | Block new orders |
 | Per-trade cost | $50 USDC combined | Reject order intent |

@@ -97,6 +97,10 @@ class _Breaker:
     def __init__(self):
         self.booked = []
         self.trip = False
+        self.until = None                   # a time while the daily loss limit pauses the buying
+
+    def paused_until(self):
+        return self.until
 
     def book_pnl(self, pnl):
         self.booked.append(pnl)
@@ -315,6 +319,26 @@ async def test_a_tripped_day_propagates_with_the_state_saved(tmp_path, monkeypat
         await q.poll_once(now=T0 + 60)
     saved = json.loads((tmp_path / "reward.json").read_text())
     assert saved["quotes"][0]["shares"] == pytest.approx(20.0)
+
+
+@pytest.mark.asyncio
+async def test_a_daily_loss_pause_withdraws_the_bid_and_keeps_the_ask(tmp_path, monkeypatch):
+    q, c, b, _ = await _opened(tmp_path, monkeypatch)
+    ids = _ids(c)
+    b.until = "a time"
+    await q.poll_once(now=T0 + 60)
+    assert c.cancelled == [ids["BUY"]] and q._quotes["0xa"].ask_id == ids["SELL"]
+    b.until = None
+    await q.poll_once(now=T0 + 120)
+    assert [(s, p) for _, _, s, p, _ in c.placed[2:]] == [("BUY", 0.02)]
+
+
+@pytest.mark.asyncio
+async def test_a_daily_loss_pause_opens_no_quote(tmp_path, monkeypatch):
+    q, c, b, _ = _rig(tmp_path, monkeypatch)
+    b.until = "a time"
+    await q.poll_once(now=T0)
+    assert c.buys == [] and c.placed == []
 
 
 # ── following the book ────────────────────────────────────────────────────────

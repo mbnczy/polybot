@@ -386,7 +386,7 @@ class RewardQuoter:
             return
         try:
             await self._apply_fills(now)
-            if not self._stopped:
+            if self._may_buy():
                 await self._enter(now)
             await self._requote_all(now)
             await self._check_balances()
@@ -459,6 +459,10 @@ class RewardQuoter:
     def _plan(self, market: RewardMarket, book: "dict | None") -> "Plan | None":
         return plan_quote(market, book, max_cost=self._max_cost, min_score=REWARD_MIN_SCORE,
                           max_spread_cost=REWARD_MAX_SPREAD_COST)
+
+    def _may_buy(self) -> bool:
+        """Not once stopped, and not while the daily loss limit pauses the buying."""
+        return not self._stopped and self._breaker.paused_until() is None
 
     async def _enter(self, now: float) -> None:
         """Open quotes: all of them once, then replacements for markets that emptied."""
@@ -582,7 +586,7 @@ class RewardQuoter:
         await self._say(f"🎯 REWARD QUOTE — sold {sold:.2f} {q.outcome} @ {price:.3f}, "
                         f"{realised:+.4f} USDC\n  {q.title[:60]}", kind="trade")
         self._save()
-        self._breaker.book_pnl(round(realised, 6))           # raises when the day is through its limit
+        self._breaker.book_pnl(round(realised, 6))           # at the day's limit: raises, or pauses the buying
 
     # ── keeping the two orders at the book ────────────────────────────────────
 
@@ -635,7 +639,7 @@ class RewardQuoter:
 
         # The bid: the lot, at the best price others bid, while it scores and fits.
         want = 0.0
-        if not self._stopped and bid_lvl is not None and ask_lvl is not None \
+        if self._may_buy() and bid_lvl is not None and ask_lvl is not None \
                 and order_score(q.max_spread, (ask_lvl[0] - bid_lvl[0]) * 50.0) > 0.0:
             want = bid_shares_within(self._max_cost, q.cost, bid_lvl[0],
                                      max(q.lot, q.min_size), q.min_size)

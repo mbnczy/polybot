@@ -413,6 +413,8 @@ class TelegramNotifier:
         L.append(f"  open positions <code>{_h(status.get('open_positions', 0))}</code>"
                  f" / <code>{_h(extra.get('max_positions', '?'))}</code>")
         L.append(f"  breaker        <code>{'TRIPPED' if status.get('tripped') else 'ok'}</code>")
+        if status.get("paused_until"):
+            L.append(f"  buying paused  <code>until {_h(status['paused_until'])}</code> (daily loss limit)")
 
         L.append("")
         L.append("<b>Config</b>")
@@ -862,6 +864,8 @@ class TelegramNotifier:
                     f"  Session PnL:     <code>{raw.get('session_pnl', 0.0):+.4f}</code>\n"
                     f"  Daily loss limit:<code>{raw.get('daily_loss_limit', 'n/a')}</code>"
                 )
+                if raw.get("paused_until"):
+                    text += f"\n  Buying paused until <code>{_h(raw['paused_until'])}</code>"
             except Exception as exc:  # noqa: BLE001
                 logger.error("Error building /status reply: %s", exc)
                 text = f"<b>Status error</b>\n<code>{_h(exc)}</code>"

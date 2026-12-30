@@ -1005,6 +1005,19 @@ async def auto_redeem_loop(redeemer: AutoRedeemer) -> None:
         raise
 
 
+def _pause_notice(status: dict) -> str:
+    """What to tell the owner when a daily-loss pause has started or ended."""
+    until = status.get("paused_until")
+    if not until:
+        return "✅ DAILY LOSS PAUSE OVER — new positions may be opened again."
+    return (
+        f"⛔ DAILY LOSS LIMIT REACHED — {status.get('daily_pnl', 0.0):+.2f} USDC today, "
+        f"limit {status.get('daily_loss_limit', 0.0):+.2f}\n"
+        f"  Nothing new is bought until {until}.\n"
+        f"  The bot runs on: what is held is still sold and settled."
+    )
+
+
 async def heartbeat_loop(
     breaker:       CircuitBreaker,
     notifier:      TelegramNotifier,
@@ -1021,18 +1034,23 @@ async def heartbeat_loop(
     ping every TELEGRAM_HEARTBEAT_S seconds (default 3600 = hourly; 0 = never).
 
     The 60-s inner cadence must stay — it drives the Prometheus gauges and the
-    journal heartbeat line — so only the Telegram send is throttled.
+    journal heartbeat line — so only the Telegram send is throttled. A daily-loss
+    pause that starts or ends is announced at once, whatever that throttle says.
     """
     logger.info(
         "heartbeat_loop started | telegram_heartbeat=%s",
         f"{_telegram_heartbeat_s:.0f}s" if _telegram_heartbeat_s > 0 else "off",
     )
     last_tg_ping = time.monotonic()   # startup notify already announced us
+    paused = None
     try:
         while True:
             await asyncio.sleep(HEARTBEAT_INTERVAL)
             status = breaker.status_dict()
             logger.info("Heartbeat | %s", status)
+            if status.get("paused_until") != paused:
+                paused = status.get("paused_until")
+                await notifier.notify(_pause_notice(status), kind="critical")
 
             # Where NegRisk evaluation stops. A silent pipeline is a diagnosis
             # problem before it is a tuning problem: on 2026-09-09 this path

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import os
 
 import pytest
 
+import risk.circuit_breaker as cb
 from execution import options_guard as og
 from strategy import options_signals as sig
 from strategy.options_pricer import YEAR_S
@@ -102,9 +104,13 @@ class FakeClient:
 class Breaker:
     def __init__(self):
         self.booked: list = []
+        self.until = None                   # a time while the daily loss limit pauses the buying
 
     def book_pnl(self, x):
         self.booked.append(x)
+
+    def paused_until(self):
+        return self.until
 
 
 class Notifier:
@@ -276,6 +282,47 @@ def test_the_loss_stop_cancels_the_bids_and_opens_nothing(tmp_path):
     assert g._stopped and g._bids == {} and "o2" in client.cancelled
     run(g.poll_once(now=NOW + 75))
     assert len(client.posted) == 2 and client.sold == []                    # nothing new; held, not dumped
+
+
+def test_a_daily_loss_pause_stops_the_buying_and_nothing_else(tmp_path):
+    a, b = _meta(CID_A, K93), _meta(CID_B, K93, yes="Y2", no="N2")
+    feed, client = _setup(tmp_path, a, b)
+    g = _guard(tmp_path, client, feed, params=PARAMS.with_(max_underlying_usdc=20.0))
+    run(g.poll_once(now=NOW + 30))
+    size = client.posted[0][3]
+    client.fills.append({"order": "o1", "trade": "t1", "shares": size, "price": 0.81, "ts": NOW + 40})
+    run(g.poll_once(now=NOW + 45))                                           # one held, one bid resting
+    g._breaker.until = datetime.datetime(2026, 12, 26, 13, 2, tzinfo=datetime.timezone.utc)
+    client.books["Y"] = _raw(0.89, 0.91)
+    run(g.poll_once(now=NOW + 60))
+    assert [s[0] for s in client.sold] == ["Y"]                              # the take-profit still sells
+    assert client.cancelled == ["o2"] and g._bids == {}
+    run(g.poll_once(now=NOW + 75))
+    assert len(client.posted) == 2 and "not buying until 12-26 13:02 UTC" in g.summary()
+    g._breaker.until = None
+    run(g.poll_once(now=NOW + 90))
+    assert len(client.posted) == 3 and client.posted[2][0] == "Y2"           # and buying goes on after it
+
+
+@pytest.mark.parametrize("action, sold", [("pause", {"Y", "Y2"}), ("halt", {"Y"})])
+def test_what_the_loss_that_reaches_the_daily_limit_leaves_unsold(tmp_path, monkeypatch, action, sold):
+    monkeypatch.setattr(cb, "DAILY_LOSS_ACTION", action)
+    monkeypatch.setattr(cb, "DAILY_LOSS_LIMIT", -1.0)
+    a, b = _meta(CID_A, K93), _meta(CID_B, K93, yes="Y2", no="N2")
+    feed, client = _setup(tmp_path, a, b, books={"Y": _raw(0.94, 0.96), "Y2": _raw(0.94, 0.96)})
+    g = _guard(tmp_path, client, feed)
+    g._breaker = cb.CircuitBreaker(starting_balance=500.0)
+    for cid, meta in ((CID_A, a), (CID_B, b)):                               # each sale loses 1.03
+        g._positions[cid] = og.Position(cid=cid, title=meta["q"], coin="BTC", side="YES", token=meta["yes"],
+                                        shares=50.0, cost=48.0, edge=0.04, opened=NOW, expiry=EXP, dirn=1,
+                                        mode="maker", meta=meta, ev_neg_since=NOW - og.OPTIONS_EV_PERSIST_S)
+    if action == "halt":
+        with pytest.raises(cb.CircuitBreakerTripped):
+            run(g.poll_once(now=NOW + 30))
+    else:
+        run(g.poll_once(now=NOW + 30))
+        assert g._breaker.paused_until() is not None
+    assert {s[0] for s in client.sold} == sold and client.posted == []
 
 
 def test_a_dry_run_sends_nothing(tmp_path):

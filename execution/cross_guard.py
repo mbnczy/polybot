@@ -1186,8 +1186,10 @@ class CrossGuard:
                 await self._settle_attempt(a, now)           # both legs filled
                 continue
             # One leg filled: finish the pair now if crossing the other still pays,
-            # rather than at expiry, when that ask is usually gone.
-            if now - a.placed_at < self._maker_ttl and not await self._completion_pays(a):
+            # rather than at expiry, when that ask is usually gone. A pause at the
+            # daily loss limit takes the resting bids down as an expiry does.
+            rests = now - a.placed_at < self._maker_ttl and self._breaker.paused_until() is None
+            if rests and not await self._completion_pays(a):
                 continue
             if not await self._cancel_attempt(a, now):
                 continue                                     # tried again next poll

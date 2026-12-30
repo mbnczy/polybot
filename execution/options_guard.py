@@ -32,6 +32,8 @@ The rules (strategy/options_signals.py)
     (2026-12-09: three on one expiry within two hours).
   • Stop: at OPTIONS_MAX_LOSS_USDC (realised plus what is held, at the bid) the
     bids are cancelled and nothing new is opened; exits go on.
+  • Day: at the breaker's DAILY_LOSS_LIMIT the same for 24 hours, with
+    DAILY_LOSS_ACTION=pause. With halt the whole bot stops, exits included.
 
 Replayed on 2026-12-07..13 this variant made 14 trades, all winners: +6.91 USDC
 on 20 USDC with Kelly 0.5. A small sample; Dr. Králik approved going live on
@@ -469,7 +471,9 @@ class OptionsValueGuard:
     def summary(self) -> str:
         if not self._enabled and not self._positions:
             return "off"
+        paused = self._breaker.paused_until()
         state = (f"stopped ({self._stopped})" if self._stopped
+                 else f"not buying until {paused:%m-%d %H:%M} UTC (daily loss limit)" if paused
                  else "dry run" if self._dry_run else "trading" if self._enabled else "off")
         age = time.time() - float(self._feed.get("t") or 0.0) if self._feed else None
         return (f"{state} | feed {'none' if age is None else f'{age:.0f}s old'}, fresh {','.join(self._fresh) or 'none'}"
@@ -520,7 +524,7 @@ class OptionsValueGuard:
                     logger.warning("OptionsGuard | book read failed: %s", exc)
             await self._exits(now, surfaces, books)
             touched = await self._keep_bids(now, surfaces, books)
-            if not self._stopped:
+            if not self._stopped and self._breaker.paused_until() is None:
                 await self._read_cash(now)
                 await self._enter(now, markets, surfaces, books, touched)
             await self._check_stop(now)
@@ -763,19 +767,22 @@ class OptionsValueGuard:
     def _book(self, realised: float) -> None:
         self._realised += realised
         self._save()
-        self._breaker.book_pnl(round(realised, 6))      # raises when the day is through its limit
+        self._breaker.book_pnl(round(realised, 6))      # at the day's limit: raises, or pauses the buying
 
     # ── bids ──────────────────────────────────────────────────────────────────
 
     async def _keep_bids(self, now: float, surfaces: dict, books: dict) -> set[str]:
         """Cancel the bids that should not rest any more. Returns their markets."""
         touched: set[str] = set()
+        paused = self._breaker.paused_until() is not None
         for cid, b in list(self._bids.items()):
             pm = market_from(b.meta)
             got = self._price(pm, surfaces, books)
             why = ""
             if self._stopped:
                 why = "stopped"
+            elif paused:
+                why = "daily loss limit"
             elif got is None:
                 why = "no fresh fair value or book"
             elif (pm.expiry_ts - now) / 3600.0 < self._p.min_time_to_end_h:

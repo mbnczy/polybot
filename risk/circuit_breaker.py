@@ -7,10 +7,12 @@ Runs entirely in-memory with zero I/O overhead on the hot check path.
 
 Rules enforced
 ──────────────
-1. Hard daily loss limit  (raises CircuitBreakerTripped)
+1. Hard daily loss limit  (DAILY_LOSS_ACTION: halt or pause)
    Trips when cumulative realised PnL over the rolling 24-hour window drops
-   to or below DAILY_LOSS_LIMIT (-250.0 USDC).  State is persisted to
-   daily_state.json so the limit survives VPS restarts.
+   to or below DAILY_LOSS_LIMIT (-250.0 USDC).  "halt" raises
+   CircuitBreakerTripped and the bot stops; "pause" opens nothing new for 24
+   hours while the bot, and with it every exit, runs on.  State is persisted to
+   daily_state.json so the limit and the pause survive VPS restarts.
 
 2. Session drawdown guard  (returns False)
    Block new orders when cumulative session PnL falls below
@@ -60,10 +62,10 @@ logger = logging.getLogger(__name__)
 # ── Hard limits ────────────────────────────────────────────────────────────────
 def _daily_loss_limit_from_env() -> float:
     """
-    DAILY_LOSS_LIMIT — hard daily realised-loss floor (negative USDC). Breaching
-    it raises CircuitBreakerTripped → cancel-all + halt. Env-configurable so it
-    can be scaled to the actual account size (a −250 default is meaningless on a
-    small account). Must be negative.
+    DAILY_LOSS_LIMIT — hard daily realised-loss floor (negative USDC). What
+    breaching it does is DAILY_LOSS_ACTION. Env-configurable so it can be scaled
+    to the actual account size (a −250 default is meaningless on a small
+    account). Must be negative.
     """
     raw = os.environ.get("DAILY_LOSS_LIMIT", "").strip()
     if not raw:
@@ -77,7 +79,30 @@ def _daily_loss_limit_from_env() -> float:
     return lim
 
 
-DAILY_LOSS_LIMIT:   float = _daily_loss_limit_from_env()  # USDC; triggers CircuitBreakerTripped
+DAILY_LOSS_LIMIT:   float = _daily_loss_limit_from_env()  # USDC; see DAILY_LOSS_ACTION
+
+DAILY_LOSS_ACTIONS = ("halt", "pause")
+
+
+def _daily_loss_action_from_env() -> str:
+    """
+    DAILY_LOSS_ACTION — what reaching DAILY_LOSS_LIMIT does.
+
+      halt   (default) raises CircuitBreakerTripped: main() cancels every order
+             and stops the bot until someone starts it again. What is held then
+             gets no exits, as on 2026-12-25, when the bot also stayed off for
+             days.
+      pause  nothing new is opened for 24 hours. The bot runs on, so exits, sales
+             and settlements do too. See CircuitBreaker.paused_until.
+    """
+    action = os.environ.get("DAILY_LOSS_ACTION", "").strip().lower() or "halt"
+    if action not in DAILY_LOSS_ACTIONS:
+        raise ValueError(f"DAILY_LOSS_ACTION={action!r}: one of {', '.join(DAILY_LOSS_ACTIONS)}")
+    return action
+
+
+DAILY_LOSS_ACTION: str = _daily_loss_action_from_env()
+_PAUSE = datetime.timedelta(hours=24)
 
 
 def _pair_cap_from_env() -> float:
@@ -114,7 +139,8 @@ _DAILY_STATE_PATH: str = os.environ.get("DAILY_STATE_PATH") or os.path.normpath(
 
 class CircuitBreakerTripped(Exception):
     """
-    Raised (not just returned) when the hard daily loss limit is breached.
+    Raised (not just returned) when the hard daily loss limit is breached and
+    DAILY_LOSS_ACTION is "halt".
 
     Propagates out of strategy_loop uncaught and surfaces in main() so the
     event loop can call cancel_all_orders() and halt the bot.
@@ -160,6 +186,13 @@ class _State:
 class _DailyState:
     window_start: datetime.datetime   # UTC-aware; anchor of the rolling 24-h window
     daily_pnl:    float = 0.0
+    paused_until: Optional[datetime.datetime] = None   # set by DAILY_LOSS_ACTION=pause
+
+
+def _utc(text: str) -> datetime.datetime:
+    """An ISO time, UTC-aware; one without a zone is taken as UTC."""
+    t = datetime.datetime.fromisoformat(text)
+    return t if t.tzinfo is not None else t.replace(tzinfo=datetime.timezone.utc)
 
 
 class CircuitBreaker:
@@ -179,7 +212,7 @@ class CircuitBreaker:
             n_shares=n_shares,
             combined_cost_usdc=n_shares * (0.47 + 0.50),
         )
-        if cb.check_arb(intent):          # raises CircuitBreakerTripped if daily limit hit
+        if cb.check_arb(intent):          # at the daily limit: raises, or False on a pause
             await client.execute_arb_pair(...)
             guaranteed_profit = n_shares * (1.0 - (0.47 + 0.50))
             cb.on_arb_open()
@@ -221,12 +254,11 @@ class CircuitBreaker:
         try:
             with open(_DAILY_STATE_PATH, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-            window_start = datetime.datetime.fromisoformat(raw["window_start"])
-            if window_start.tzinfo is None:
-                window_start = window_start.replace(tzinfo=datetime.timezone.utc)
+            paused = raw.get("paused_until")
             return _DailyState(
-                window_start=window_start,
+                window_start=_utc(raw["window_start"]),
                 daily_pnl=float(raw["daily_pnl"]),
+                paused_until=_utc(str(paused)) if paused else None,
             )
         except FileNotFoundError:
             logger.info("daily_state.json not found — starting fresh daily window")
@@ -243,6 +275,8 @@ class CircuitBreaker:
             "window_start": self._daily.window_start.isoformat(),
             "daily_pnl":    round(self._daily.daily_pnl, 6),
         }
+        if self._daily.paused_until is not None:
+            payload["paused_until"] = self._daily.paused_until.isoformat()
         tmp_path = _DAILY_STATE_PATH + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
@@ -258,8 +292,55 @@ class CircuitBreaker:
                 self._daily.daily_pnl,
                 age.total_seconds() / 3600,
             )
-            self._daily = _DailyState(window_start=now, daily_pnl=0.0)
+            # A pause outlasts the window whose loss started it.
+            self._daily = _DailyState(window_start=now, daily_pnl=0.0,
+                                      paused_until=self._daily.paused_until)
             self._save_daily_state()
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # The daily loss limit
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def paused_until(self) -> Optional[datetime.datetime]:
+        """
+        When new positions may be opened again, or None when they may be now.
+
+        With DAILY_LOSS_ACTION=pause, reaching the daily loss limit stops every
+        purchase for 24 hours. check_arb and check_cross refuse meanwhile; a path
+        that buys without them asks this first and takes its resting bids down.
+        Nothing that sells, exits or settles asks. A gain on the way does not end
+        the pause, a further loss does not lengthen it, a restart does not lose it.
+        """
+        if DAILY_LOSS_ACTION != "pause":
+            return None
+        with self._lock:
+            self._maybe_roll_window()
+            now = datetime.datetime.now(datetime.timezone.utc)
+            day = self._daily
+            if day.paused_until is not None and now < day.paused_until:
+                return day.paused_until
+            if day.daily_pnl <= DAILY_LOSS_LIMIT:
+                day.paused_until = now + _PAUSE
+                self._save_daily_state()
+                logger.critical(
+                    "DAILY LOSS LIMIT REACHED | daily_pnl=%.2f limit=%.2f — nothing new is "
+                    "opened until %s UTC; exits go on",
+                    day.daily_pnl, DAILY_LOSS_LIMIT, f"{day.paused_until:%Y-%m-%d %H:%M}")
+            elif day.paused_until is not None:
+                day.paused_until = None
+                self._save_daily_state()
+                logger.info("Daily loss pause over | new positions may be opened again")
+            return day.paused_until
+
+    def _pause_reason(self) -> Optional[str]:
+        until = self.paused_until()
+        return None if until is None else f"daily loss limit: nothing new until {until:%m-%d %H:%M} UTC"
+
+    def _at_the_limit(self, message: str) -> None:
+        """A booking took the day to its limit: pause new positions, or raise."""
+        if DAILY_LOSS_ACTION != "pause":
+            raise CircuitBreakerTripped(message)
+        self.paused_until()
 
     # ──────────────────────────────────────────────────────────────────────────
     # Arbitrage position sizing
@@ -320,22 +401,17 @@ class CircuitBreaker:
 
         Raises CircuitBreakerTripped (does NOT return False) when the hard
         daily loss limit has been reached — this must propagate to main().
+        With DAILY_LOSS_ACTION=pause it returns False for as long as the pause
+        lasts instead.
 
         Checks applied in order:
-          1. Daily loss limit (raises on breach)
+          1. Daily loss limit (raises on breach, or False during a pause)
           2. Session drawdown guard
           3. Position count cap
           4. Combined pair cost vs. MAX_ARB_PAIR_USDC
         """
-        with self._lock:
-            self._maybe_roll_window()
-            if self._daily.daily_pnl <= DAILY_LOSS_LIMIT:
-                raise CircuitBreakerTripped(
-                    f"Daily loss limit breached: daily_pnl={self._daily.daily_pnl:.2f} "
-                    f"limit={DAILY_LOSS_LIMIT:.2f}"
-                )
-
-        reason = self._arb_blocking_reason(intent)
+        self._raise_on_a_halted_day()
+        reason = self._pause_reason() or self._arb_blocking_reason(intent)
         # Kept so the caller can say why in the episode summary.
         self.last_block_reason = reason or ""
         if reason:
@@ -345,6 +421,16 @@ class CircuitBreaker:
 
         self._state.orders_passed += 1
         return True
+
+    def _raise_on_a_halted_day(self) -> None:
+        """CircuitBreakerTripped when the day is at its limit and DAILY_LOSS_ACTION is halt."""
+        with self._lock:
+            self._maybe_roll_window()
+            if DAILY_LOSS_ACTION != "pause" and self._daily.daily_pnl <= DAILY_LOSS_LIMIT:
+                raise CircuitBreakerTripped(
+                    f"Daily loss limit breached: daily_pnl={self._daily.daily_pnl:.2f} "
+                    f"limit={DAILY_LOSS_LIMIT:.2f}"
+                )
 
     def _arb_blocking_reason(self, intent: ArbOrderIntent) -> Optional[str]:
         s = self._state
@@ -420,7 +506,8 @@ class CircuitBreaker:
             pnl = n_shares × (1.0 - combined_cost_per_share)
 
         Updates both session PnL (in-memory) and daily PnL (persisted to JSON).
-        Raises CircuitBreakerTripped if the daily loss limit is now breached.
+        Raises CircuitBreakerTripped if the daily loss limit is now breached, or
+        starts the pause (DAILY_LOSS_ACTION).
         """
         self._state.session_pnl  += pnl
         self._state.open_positions = max(0, self._state.open_positions - 1)
@@ -448,7 +535,7 @@ class CircuitBreaker:
         )
 
         if daily_pnl_snapshot <= DAILY_LOSS_LIMIT:
-            raise CircuitBreakerTripped(
+            self._at_the_limit(
                 f"Daily loss limit hit on fill: daily_pnl={daily_pnl_snapshot:.2f} "
                 f"limit={DAILY_LOSS_LIMIT:.2f}"
             )
@@ -457,7 +544,8 @@ class CircuitBreaker:
         """
         Realised P&L that belongs to no open slot: naked shares a partial unwind
         left behind, sold later. on_fill would also release a reservation that
-        nobody holds any more.
+        nobody holds any more. At the daily loss limit it raises or starts the
+        pause, like on_fill.
         """
         self._state.session_pnl += pnl
         with self._lock:
@@ -470,7 +558,7 @@ class CircuitBreaker:
             pnl, self._state.session_pnl, daily_pnl_snapshot,
         )
         if daily_pnl_snapshot <= DAILY_LOSS_LIMIT:
-            raise CircuitBreakerTripped(
+            self._at_the_limit(
                 f"Daily loss limit hit: daily_pnl={daily_pnl_snapshot:.2f} "
                 f"limit={DAILY_LOSS_LIMIT:.2f}"
             )
@@ -493,16 +581,11 @@ class CircuitBreaker:
         session and daily totals as every bundle, so the daily loss limit and the
         drawdown guard cover both strategies at once.
 
-        Raises CircuitBreakerTripped at the daily loss limit, like check_arb.
+        Raises CircuitBreakerTripped at the daily loss limit, or returns False
+        during a pause, like check_arb.
         """
-        with self._lock:
-            self._maybe_roll_window()
-            if self._daily.daily_pnl <= DAILY_LOSS_LIMIT:
-                raise CircuitBreakerTripped(
-                    f"Daily loss limit breached: daily_pnl={self._daily.daily_pnl:.2f} "
-                    f"limit={DAILY_LOSS_LIMIT:.2f}"
-                )
-        reason = self._cross_blocking_reason(committed_usdc)
+        self._raise_on_a_halted_day()
+        reason = self._pause_reason() or self._cross_blocking_reason(committed_usdc)
         if reason:
             self._state.orders_blocked += 1
             logger.warning("Cross entry BLOCKED [%s] | committed=%.4f USDC",
@@ -565,8 +648,8 @@ class CircuitBreaker:
 
         Deliberately does not touch the fill timestamps: those tell the auto-tuner
         whether BUNDLE signals convert, and a cross exit says nothing about that.
-        Raises CircuitBreakerTripped when the result puts the day through its
-        loss limit.
+        Raises CircuitBreakerTripped, or starts the pause, when the result puts the
+        day through its loss limit.
         """
         self.release_cross(committed_usdc)
         self._state.session_pnl += pnl
@@ -582,7 +665,7 @@ class CircuitBreaker:
             self._cross_open, self._cross_committed,
         )
         if daily <= DAILY_LOSS_LIMIT:
-            raise CircuitBreakerTripped(
+            self._at_the_limit(
                 f"Daily loss limit hit on cross close: daily_pnl={daily:.2f} "
                 f"limit={DAILY_LOSS_LIMIT:.2f}"
             )
@@ -607,6 +690,7 @@ class CircuitBreaker:
         return sum(1 for t in self._fill_times if t >= ts)
 
     def status_dict(self) -> dict:
+        paused = self.paused_until()
         with self._lock:
             daily_pnl          = self._daily.daily_pnl
             daily_window_start = self._daily.window_start.isoformat()
@@ -617,6 +701,7 @@ class CircuitBreaker:
             "daily_pnl":         round(daily_pnl, 4),
             "daily_loss_limit":  DAILY_LOSS_LIMIT,
             "daily_window_start": daily_window_start,
+            "paused_until":      f"{paused:%Y-%m-%d %H:%M} UTC" if paused else None,
             "open_positions":    s.open_positions,
             "cross_open":        self._cross_open,
             "cross_committed_usdc": round(self._cross_committed, 4),
