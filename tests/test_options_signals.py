@@ -5,8 +5,9 @@ from __future__ import annotations
 import pytest
 
 from strategy.options_signals import (
-    Book, Entry, Exposure, Params, direction, entries, exit_decision, kelly_fraction,
-    maker_price, needs_requote, room_usdc, size_shares, taker_fee, vrp_buffer,
+    Book, Entry, Exposure, Params, direction, entries, exit_ask, exit_decision, kelly_fraction,
+    lean_per_share, lean_room_shares, maker_price, needs_requote, room_usdc, size_shares, taker_fee,
+    token_value, vrp_buffer,
 )
 
 P = Params()
@@ -163,5 +164,63 @@ def test_the_end_mode_and_the_maker_ticks_are_switches(monkeypatch):
     monkeypatch.setenv("OPTIONS_MAKER_TICKS", "0")
     assert Params.from_env().maker_ticks == 1
     monkeypatch.setenv("OPTIONS_END_MODE", "sometimes")
+    with pytest.raises(ValueError):
+        Params.from_env()
+
+
+def test_a_token_is_worth_part_our_price_part_the_market():
+    book = Book(bid=0.80, ask=0.84, tick=0.01)
+    assert token_value(0.90, book, 0.67) == pytest.approx(0.67 * 0.90 + 0.33 * 0.82)
+    assert token_value(0.90, book, 1.0) == pytest.approx(0.90) and token_value(0.90, book, 0.0) == pytest.approx(0.82)
+    assert token_value(0.90, Book(bid=None, ask=0.84), 0.67) is None
+
+
+def test_the_offer_is_alone_at_the_best_ask_and_over_the_value():
+    book = Book(bid=0.80, ask=0.84, tick=0.01)
+    assert exit_ask(0.82, book, 0.01) == pytest.approx(0.83)        # exactly value + 1 c
+    assert exit_ask(0.821, book, 0.01) is None                      # not worth it: held
+    assert exit_ask(0.50, Book(bid=0.83, ask=0.84, tick=0.01), 0.01) is None    # a tick under the ask is the bid
+    assert exit_ask(0.50, Book(bid=0.80, ask=None, tick=0.01), 0.01) is None
+    assert exit_ask(0.50, Book(bid=None, ask=0.84, tick=0.01), 0.01) == pytest.approx(0.83)
+
+
+def test_the_lean_is_the_slope_of_the_probability():
+    from strategy.options_pricer import norm_cdf
+    import math
+    s = 0.6 * math.sqrt(24 / 24 / 365)
+
+    def above(f, k):
+        return norm_cdf(math.log(f / k) / s - s / 2)
+    bump = (above(48_000 * 1.001, 47_000) - above(48_000, 47_000)) / 0.1
+    assert lean_per_share("BTC", 47_000, None, 48_000, 0.6, 24) == pytest.approx(bump, rel=0.02)
+    # A bracket is the lower strike less the upper, "below" loses when the coin rises.
+    a, b = (lean_per_share("BTC", k, None, 48_000, 0.6, 24) for k in (47_000, 49_000))
+    assert lean_per_share("BTC", 47_000, 49_000, 48_000, 0.6, 24) == pytest.approx(a - b)
+    assert lean_per_share("BTC", None, 47_000, 48_000, 0.6, 24) == pytest.approx(-a)
+    assert lean_per_share("ETH", 47_000, None, 48_000, 0.6, 24) == pytest.approx(1.15 * a)    # ETH moves further
+    assert lean_per_share("BTC", 47_000, None, 48_000, 0.6, 0.0) == lean_per_share("BTC", 47_000, None, 48_000, 0.6, 0.25)
+    assert lean_per_share("BTC", 47_000, None, 0.0, 0.6, 24) == 0.0
+
+
+def test_the_lean_cap_leaves_room_against_the_book():
+    assert lean_room_shares(0.0, 0.05, 1.0) == pytest.approx(20)
+    assert lean_room_shares(0.6, 0.05, 1.0) == pytest.approx(8)     # the same way: what is left
+    assert lean_room_shares(0.6, -0.05, 1.0) == pytest.approx(32)   # against it: through zero to the other side
+    assert lean_room_shares(1.4, 0.05, 1.0) == 0.0                  # already over: only against
+    assert lean_room_shares(1.4, 0.0, 1.0) == float("inf")
+
+
+def test_the_exit_mode_the_weight_and_the_lean_cap_are_switches(monkeypatch):
+    for name in ("OPTIONS_EXIT_MODE", "OPTIONS_EXIT_EDGE", "OPTIONS_FAIR_WEIGHT", "OPTIONS_MAX_LEAN_USDC"):
+        monkeypatch.delenv(name, raising=False)
+    d = Params.from_env()
+    assert (d.exit_mode, d.exit_edge, d.fair_weight, d.max_lean_usdc) == ("taker", 0.01, 0.67, 0.0)
+    monkeypatch.setenv("OPTIONS_EXIT_MODE", "Maker")
+    monkeypatch.setenv("OPTIONS_EXIT_EDGE", "0.02")
+    monkeypatch.setenv("OPTIONS_FAIR_WEIGHT", "1.5")
+    monkeypatch.setenv("OPTIONS_MAX_LEAN_USDC", "1")
+    p = Params.from_env()
+    assert (p.exit_mode, p.exit_edge, p.fair_weight, p.max_lean_usdc) == ("maker", 0.02, 1.0, 1.0)
+    monkeypatch.setenv("OPTIONS_EXIT_MODE", "market")
     with pytest.raises(ValueError):
         Params.from_env()

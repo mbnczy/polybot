@@ -630,6 +630,8 @@ class SimPosition:
     coin: str
     expiry: float
     ev_neg: int = 0
+    ask: "float | None" = None      # exit_mode "maker": the offer resting, and since when
+    ask_since: float = 0.0
 
 
 @dataclass
@@ -663,6 +665,11 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
     at fair - edge; one that is outbid is cancelled and may re-enter. tail > 0:
     enter only where P_Q or 1 - P_Q is under `tail`. no_exits: every position is
     held to resolution, the yardstick for the exit rules.
+
+    params.exit_mode "maker": a position is only ever offered (sig.exit_ask), and
+    sold when a later trade went through the offer; the rest is held to resolution.
+    params.max_lean_usdc: what a 1 % move may cost the open book and the resting
+    bids together (sig.lean_per_share, at each market's last look).
     """
     res = SimResult()
     cut_h = max(params.min_time_to_end_h, 24.0 * min_days)
@@ -673,6 +680,7 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
     events.sort()
     open_: dict[str, SimPosition] = {}
     resting: dict[str, dict] = {}
+    leans: dict[str, float] = {}                    # market → what a YES share gains on +1 %
     last_t = events[0][0] if events else now
 
     def close(p: SimPosition, t: float, proceeds: float, why: str) -> None:
@@ -706,9 +714,23 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
         hours_left = (m["exp"] - t) / 3600.0
         fee = float(m.get("fee") or 0.0)
         yes_book = sig.Book(bb, ba, s.bs[i], s.as_[i], float(m.get("tick") or 0.001))
+        if params.max_lean_usdc > 0.0:
+            leans[mid] = sig.lean_per_share(m["coin"], m.get("lo"), m.get("hi"), s.F[i] or 0.0, s.iv[i] or 0.0,
+                                            hours_left)
         # 1. An open position: exit?
         p = open_.get(mid)
         if p is not None and no_exits:
+            continue
+        if p is not None and params.exit_mode == "maker":
+            # An offer of one token is a bid for the other at 1 - price.
+            sold_at = None if p.ask is None else maker_filled(
+                trades.get(m["cid"], []), "NO" if p.side == "YES" else "YES", 1.0 - p.ask, p.ask_since, t)
+            if sold_at is not None:
+                close(p, sold_at, p.ask, "own offer")
+                continue
+            own = yes_book if p.side == "YES" else yes_book.mirrored()
+            value = sig.token_value(pq if p.side == "YES" else 1.0 - pq, own, params.fair_weight)
+            p.ask, p.ask_since = sig.exit_ask(value, own, params.exit_edge), t
             continue
         if p is not None:
             p_win = pq if p.side == "YES" else 1.0 - pq
@@ -757,6 +779,14 @@ def simulate(series: dict[str, Series], outcomes: dict[str, int], trades: dict[s
                                  s.F[i] or 0.5 * ((m.get("lo") or 0.0) + (m.get("hi") or 0.0)))
             room = sig.room_usdc(exposures(), m["coin"], dirn, m["exp"], params)
             shares = sig.size_shares(e, params.budget_usdc, params, room)
+            if params.max_lean_usdc > 0.0 and shares > 0:
+                lean = (sum(leans.get(k, 0.0) * x.shares * (1 if x.side == "YES" else -1) for k, x in open_.items())
+                        + sum(leans.get(k, 0.0) * r["shares"] * (1 if r["side"] == "YES" else -1)
+                              for k, r in resting.items()))
+                each = leans[mid] * (1 if e.side == "YES" else -1)
+                shares = math.floor(min(shares, sig.lean_room_shares(lean, each, params.max_lean_usdc)) * 100) / 100
+                if shares < params.min_shares:
+                    continue
             if e.mode == "taker":
                 avail = s.as_[i] if e.side == "YES" else s.bs[i]
                 shares = min(shares, math.floor(avail * 100) / 100)
@@ -1098,6 +1128,7 @@ LIVE_2026_12_13 = sig.Params(kelly_fraction=0.5, budget_usdc=20.0, max_pos_usdc=
 def variant_set(base: sig.Params, full: sig.Params) -> "dict[str, tuple[sig.Params, dict]]":
     """name -> (params, extra simulate arguments), every one bidding at the top only."""
     top = {"at_top_only": True}
+    live_12_22 = full.with_(max_pos_usdc=10.0, min_edge_maker=0.05)
     return {
         "live 12-13":                 (base, top),
         "end: hold to resolution":    (base.with_(end_mode="hold"), top),
@@ -1129,6 +1160,9 @@ def variant_set(base: sig.Params, full: sig.Params) -> "dict[str, tuple[sig.Para
         "full, 10 a position, 6c":    (full.with_(max_pos_usdc=10.0, min_edge_maker=0.06), top),
         "full, 10 a position, 5c, hold": (full.with_(max_pos_usdc=10.0, min_edge_maker=0.05,
                                                      end_mode="hold"), top),
+        # Live from 2026-12-30: sold only through its own offers, the whole book's lean capped.
+        "live 12-30":                (live_12_22.with_(exit_mode="maker", max_lean_usdc=1.0, max_per_expiry=4), top),
+        "live 12-30, no lean cap":   (live_12_22.with_(exit_mode="maker", max_per_expiry=4), top),
     }
 
 

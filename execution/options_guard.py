@@ -24,12 +24,18 @@ The rules (strategy/options_signals.py)
     last OPTIONS_MIN_TIME_TO_END_H: cancelled.
   • Taker: only at the ends of the price range (OPTIONS_TAKER_BAND), with
     OPTIONS_MIN_EDGE_TAKER after the fee.
-  • Exits as a taker at the bid: take-profit, fair value reached, expected value
-    negative for OPTIONS_EV_PERSIST_S, and near expiry the coin-flip rule.
-    Otherwise held to resolution.
-  • Caps: budget, position, coin and direction, coin and expiry. Resting bids
-    count as if filled: fills come together when the price runs through the bids
-    (2026-12-09: three on one expiry within two hours).
+  • Exits, OPTIONS_EXIT_MODE=taker: into the bid on take-profit, fair value
+    reached, expected value negative for OPTIONS_EV_PERSIST_S, and near expiry the
+    coin-flip rule. Otherwise held to resolution.
+  • Exits, OPTIONS_EXIT_MODE=maker: never into the bid. What is held is offered a
+    tick under the best ask while that is OPTIONS_EXIT_EDGE over its value
+    (OPTIONS_FAIR_WEIGHT x P_Q, the rest the book's mid); what nobody takes is
+    held to resolution.
+  • Caps: budget, position, coin and direction, coin and expiry, and with
+    OPTIONS_MAX_LEAN_USDC what a 1 % move may cost the whole book: a bet that
+    leans the way the book already does is cut to fit, one that leans against it
+    has room. Resting bids count as if filled: fills come together when the price
+    runs through the bids (2026-12-09: three on one expiry within two hours).
   • Stop: at OPTIONS_MAX_LOSS_USDC (realised plus what is held, at the bid) the
     bids are cancelled and nothing new is opened; exits go on.
   • Day: at the breaker's DAILY_LOSS_LIMIT the same for 24 hours, with
@@ -37,7 +43,10 @@ The rules (strategy/options_signals.py)
 
 Replayed on 2026-12-07..13 this variant made 14 trades, all winners: +6.91 USDC
 on 20 USDC with Kelly 0.5. A small sample; Dr. Králik approved going live on
-2026-12-13.
+2026-12-13. By 2026-12-30 the record showed why live only broke even: buying had
+gained about 16 USDC of value and selling into the bid had given 15 back. Own
+offers, the lean cap and four positions an expiry (the owner's decision that day)
+made about three times the value of the old exits in the replay of 12-06..30.
 
 Off unless OPTIONS_ARB_ENABLED=true. With OPTIONS_ARB_DRY_RUN=true (the default)
 it logs what it would do and sends nothing.
@@ -60,6 +69,7 @@ from risk.circuit_breaker import CircuitBreakerTripped
 from strategy import options_signals as sig
 from strategy.options_markets import PriceMarket
 from strategy.options_pricer import SVI, Slice, Surface
+from strategy.reward_quotes import best_other
 
 if TYPE_CHECKING:
     from core.clob_client import PolyClient
@@ -111,6 +121,15 @@ _LATE_FILL_S = 600.0
 _INFO_TTL_S = 600.0
 _RETRY_S = 120.0
 _ORPHAN_TRIES = 5
+# An offer of ours follows the best ask down at once, but up only by this much:
+# every move costs its place in the queue. And it comes down only when less than
+# half the asked edge is left, so a value that flickers does not move it.
+_OFFER_RAISE = 0.005
+_OFFER_KEEP = 0.5
+# Off the book this long before the market ends: whoever knows the outcome first
+# would take a winning share under its dollar. Selling in the last half hour gained
+# nothing in the replay of 2026-12-06..30.
+_OFFER_END_S = 600.0
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -260,6 +279,21 @@ class Bid:
 
 
 @dataclass
+class Offer:
+    """A resting maker SELL of shares held."""
+    oid:    str
+    cid:    str
+    side:   str                 # the token offered, "YES" or "NO"
+    price:  float
+    shares: float               # still resting
+    rest:   float               # shares held at posting that it does not cover
+    posted: float
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
 class Position:
     """Shares held in one market."""
     cid:     str
@@ -296,7 +330,8 @@ class Position:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class OptionsValueGuard:
-    """Bids at the top of the book where option fair value says a token is cheap; exits on the E1 rules."""
+    """Bids at the top of the book where option fair value says a token is cheap; sells into the bid on the
+    E1 rules, or only through its own offers (OPTIONS_EXIT_MODE)."""
 
     def __init__(
         self,
@@ -341,7 +376,8 @@ class OptionsValueGuard:
 
         self._positions: dict[str, Position] = {}
         self._bids: dict[str, Bid] = {}
-        # order id → what it was for: every bid of ours, resting or recently
+        self._offers: dict[str, Offer] = {}
+        # order id → what it was for: every order of ours, resting or recently
         # cancelled, so a fill that lands after a cancel is still attributed.
         self._orders: dict[str, dict] = {}
         self._applied: dict[str, float] = {}
@@ -359,16 +395,24 @@ class OptionsValueGuard:
         self._marks: dict[str, float] = {}          # cid → the bid for the side held
         self._next_resolve: dict[str, float] = {}
         self._fresh: tuple = ()
+        self._leans: dict[str, float] = {}          # cid → what a YES share gains on +1 %, last known
+        self._offer_wait: dict[str, float] = {}     # cid → no new offer before
+        self._moved_at = 0.0                        # shares last bought, sold or settled
+        self._fills_read = time.time()              # fills are known up to here
         logger.info(
             "OptionsGuard init | %s | budget %s, Kelly %.2f, position %.2f, coin+direction %.2f, "
-            "%d per coin+expiry | maker edge %.3f at +%d tick(s), taker %.3f within %.2f | take-profit %.2f, "
-            "last %.0f h: %s | stop at -%.2f | feed %s",
+            "%d per coin+expiry, lean %s | maker edge %.3f at +%d tick(s), taker %.3f within %.2f | exits: %s "
+            "| stop at -%.2f | feed %s",
             "TRADING" if self._enabled and not self._dry_run else "DRY RUN" if self._enabled else "off",
             (f"the wallet up to {self._p.budget_usdc:.2f} USDC, {OPTIONS_CASH_RESERVE_USDC:.2f} kept"
              if self._from_wallet else f"{self._p.budget_usdc:.2f} USDC"),
             self._p.kelly_fraction, self._p.max_pos_usdc, self._p.max_underlying_usdc,
-            self._p.max_per_expiry, self._p.min_edge_maker, self._p.maker_ticks, self._p.min_edge_taker,
-            self._p.taker_band, self._p.exit_capture, self._p.min_time_to_end_h, self._p.end_mode,
+            self._p.max_per_expiry,
+            f"{self._p.max_lean_usdc:.2f} per 1%" if self._p.max_lean_usdc > 0.0 else "uncapped",
+            self._p.min_edge_maker, self._p.maker_ticks, self._p.min_edge_taker, self._p.taker_band,
+            (f"own offers {self._p.exit_edge:.3f} over value ({self._p.fair_weight:.2f} x P_Q), else held"
+             if self._p.exit_mode == "maker" else
+             f"take-profit {self._p.exit_capture:.2f}, last {self._p.min_time_to_end_h:.0f} h: {self._p.end_mode}"),
             self._max_loss, self._feed_path,
         )
 
@@ -386,10 +430,12 @@ class OptionsValueGuard:
         for row in raw.get("positions") or []:
             p = Position.from_dict(row)
             self._positions[p.cid] = p
-        # Bids the previous process left are cancelled on the first poll: nothing
+        # Orders the previous process left are cancelled on the first poll: nothing
         # follows the book for them. Their ids stay known, so fills are still applied.
-        for row in raw.get("bids") or []:
+        for row in (raw.get("bids") or []) + (raw.get("offers") or []):
             self._orphans[str(row.get("oid"))] = 0
+        self._fills_read = float(raw.get("fills_read") or raw.get("saved_at") or self._fills_read)
+        self._leans = {str(k): float(v) for k, v in (raw.get("leans") or {}).items()}
         self._orders = dict(raw.get("orders") or {})
         for row in self._orders.values():
             row.setdefault("retired", time.time())
@@ -399,7 +445,7 @@ class OptionsValueGuard:
         self._stopped = str(raw.get("stopped") or "")
         self._started_ts = raw.get("started_ts")
         if self._positions or self._orphans:
-            logger.info("OptionsGuard | restored %d position(s) (cost %.4f USDC), %d bid(s) to cancel%s",
+            logger.info("OptionsGuard | restored %d position(s) (cost %.4f USDC), %d order(s) to cancel%s",
                         len(self._positions), sum(p.cost for p in self._positions.values()),
                         len(self._orphans), f" | stopped: {self._stopped}" if self._stopped else "")
         return len(self._positions)
@@ -410,6 +456,8 @@ class OptionsValueGuard:
             "stopped": self._stopped, "realised": self._realised,
             "positions": [p.as_dict() for p in self._positions.values()],
             "bids": [b.as_dict() for b in self._bids.values()],
+            "offers": [o.as_dict() for o in self._offers.values()],
+            "leans": self._leans, "fills_read": self._fills_read,
             "orders": self._orders, "applied": self._applied, "closed": self._closed[-200:],
         }
         try:
@@ -461,6 +509,7 @@ class OptionsValueGuard:
     def _wallet_moved(self, now: float) -> None:
         """Shares were bought, sold or settled: the wallet is read again once that has settled."""
         self._cash_at = min(self._cash_at, now - _CASH_TTL_S + _CASH_SETTLE_S)
+        self._moved_at = now
 
     def result(self) -> float:
         """Realised result plus the shares held, marked at the bid (at cost when no bid was read)."""
@@ -476,8 +525,11 @@ class OptionsValueGuard:
                  else f"not buying until {paused:%m-%d %H:%M} UTC (daily loss limit)" if paused
                  else "dry run" if self._dry_run else "trading" if self._enabled else "off")
         age = time.time() - float(self._feed.get("t") or 0.0) if self._feed else None
+        own = f", {len(self._offers)} offer(s)" if self._p.exit_mode == "maker" else ""
+        if self._p.max_lean_usdc > 0.0:
+            own += f", lean {self.lean():+.2f} of {self._p.max_lean_usdc:.2f} per 1%"
         return (f"{state} | feed {'none' if age is None else f'{age:.0f}s old'}, fresh {','.join(self._fresh) or 'none'}"
-                f" | {len(self._positions)} position(s), {len(self._bids)} bid(s) | in use "
+                f" | {len(self._positions)} position(s), {len(self._bids)} bid(s){own} | in use "
                 f"{self.committed():.2f} of {self.bankroll():.2f} USDC | result {self.result():+.4f} "
                 f"(realised {self._realised:+.4f})")
 
@@ -522,7 +574,11 @@ class OptionsValueGuard:
                     books = await self._client.get_orderbooks(sorted(tokens))
                 except Exception as exc:  # noqa: BLE001 — no books: the bids come down, nothing opens
                     logger.warning("OptionsGuard | book read failed: %s", exc)
-            await self._exits(now, surfaces, books)
+            self._note_leans(now, surfaces)
+            if self._p.exit_mode == "maker":
+                await self._keep_offers(now, surfaces, books)
+            else:
+                await self._exits(now, surfaces, books)
             touched = await self._keep_bids(now, surfaces, books)
             if not self._stopped and self._breaker.paused_until() is None:
                 await self._read_cash(now)
@@ -535,7 +591,7 @@ class OptionsValueGuard:
         for oid, tries in list(self._orphans.items()):
             try:
                 await self._client.cancel_order(oid)
-                logger.warning("OptionsGuard | cancelled a bid left resting: %s", oid[:14])
+                logger.warning("OptionsGuard | cancelled an order left resting: %s", oid[:14])
                 del self._orphans[oid]
             except Exception as exc:  # noqa: BLE001
                 self._orphans[oid] = tries + 1
@@ -614,6 +670,31 @@ class OptionsValueGuard:
 
     # ── caps ──────────────────────────────────────────────────────────────────
 
+    def _note_leans(self, now: float, surfaces: dict) -> None:
+        """The lean of what is held and bid for, at the current spot; the last known where a coin has no fresh smiles."""
+        metas = {p.cid: p.meta for p in self._positions.values()} | {b.cid: b.meta for b in self._bids.values()}
+        for cid, meta in metas.items():
+            self._lean_of(market_from(meta), surfaces, now)
+        for cid in [c for c in self._leans if c not in metas]:
+            del self._leans[cid]
+
+    def _lean_of(self, pm: PriceMarket, surfaces: dict, now: float) -> float:
+        """USDC one YES share of this market gains when the coins rise 1 %; nothing once it has ended."""
+        if now >= pm.expiry_ts:
+            self._leans[pm.condition_id] = 0.0
+            return 0.0
+        got = surfaces.get(pm.coin)
+        fwd, iv = (got[0].forward(pm.expiry_ts), got[0].atm_iv(pm.expiry_ts)) if got else (None, None)
+        if fwd and iv:
+            self._leans[pm.condition_id] = sig.lean_per_share(pm.coin, pm.lo, pm.hi, fwd, iv,
+                                                              (pm.expiry_ts - now) / 3600.0)
+        return self._leans.get(pm.condition_id, 0.0)
+
+    def lean(self) -> float:
+        """USDC the book, resting bids counted as filled, gains when the coins rise 1 % (and loses when they fall)."""
+        return sum(self._leans.get(x.cid, 0.0) * x.shares * (1.0 if x.side == "YES" else -1.0)
+                   for x in (*self._positions.values(), *self._bids.values()))
+
     def _exposures(self) -> list[sig.Exposure]:
         held = [sig.Exposure(p.coin, p.dirn, p.expiry, p.cost) for p in self._positions.values()]
         bids = [sig.Exposure(str(b.meta.get("coin")), b.dirn, float(b.meta.get("exp") or 0.0), b.price * b.shares)
@@ -628,10 +709,14 @@ class OptionsValueGuard:
                 if not r.get("retired") or now - float(r["retired"]) < _LATE_FILL_S]
         if not live:
             return
-        since = max(now - _FILL_WINDOW_S, min(float(r.get("posted") or now) for r in live) - 120.0)
+        # Further back when the feed, or this process, was silent for longer: an
+        # offer can rest for days.
+        since = max(min(now - _FILL_WINDOW_S, self._fills_read - _LATE_FILL_S),
+                    min(float(r.get("posted") or now) for r in live) - 120.0)
         fills = await self._client.fills_since(since)
         if fills is None:
             return
+        self._fills_read = now
         for f in sorted(fills, key=lambda f: f.get("ts") or 0.0):
             oid = str(f.get("order") or "").lower()
             row = self._orders.get(oid)
@@ -651,6 +736,9 @@ class OptionsValueGuard:
             del self._orders[oid]
 
     async def _filled(self, oid: str, row: dict, shares: float, price: float, now: float) -> None:
+        if row.get("action") == "SELL":
+            await self._offer_filled(oid, row, shares, price, now)
+            return
         cid, meta = row["cid"], row.get("meta") or {}
         p = self._positions.get(cid)
         if p is None:
@@ -738,6 +826,154 @@ class OptionsValueGuard:
             self._close(p, now, why)
         self._book(realised)
 
+    # ── exits through our own offers ──────────────────────────────────────────
+
+    def _book_of(self, p: Position, pm: PriceMarket, books: dict) -> sig.Book:
+        """The book of the token held, without our own offer. NO's offers are the YES book's bids, mirrored."""
+        raw, o = books.get(pm.yes_token), self._offers.get(p.cid)
+        size = o.shares if o else 0.0
+        if p.side == "YES":
+            ask = best_other(raw, "asks", o.price if o else None, size, min_level=1.0)
+            bid = best_other(raw, "bids")
+        else:
+            ask = best_other(raw, "bids", round(1.0 - o.price, 6) if o else None, size, min_level=1.0)
+            bid = best_other(raw, "asks")
+            ask, bid = (None if x is None else (round(1.0 - x[0], 6), x[1]) for x in (ask, bid))
+        return sig.Book(bid[0] if bid else None, ask[0] if ask else None, tick=self._tick(pm))
+
+    async def _keep_offers(self, now: float, surfaces: dict, books: dict) -> None:
+        """
+        Every position is offered alone at the best ask while that is worth more
+        than holding it (sig.exit_ask), and only then. Nothing is sold into the bid.
+        """
+        for cid, p in list(self._positions.items()):
+            o, ending = self._offers.get(cid), now >= p.expiry - _OFFER_END_S
+            if ending and o is not None:
+                await self._cancel_offer(o, "the market is ending", now)
+            if now >= p.expiry:
+                continue                            # settles: _resolve
+            pm = market_from(p.meta)
+            got = self._price(pm, surfaces, books)
+            book = self._book_of(p, pm, books)
+            if book.bid is not None:
+                self._marks[cid] = book.bid
+            if ending:
+                continue
+            value = None
+            if got is not None and not flags(pm, got[2], got[3]):
+                value = sig.token_value(got[0] if p.side == "YES" else 1.0 - got[0], book, self._p.fair_weight)
+            if o is not None:
+                why = self._misplaced(o, p, value, book)
+                if not why or not await self._cancel_offer(o, why, now):
+                    continue
+            want = None if value is None else sig.exit_ask(value, book, self._p.exit_edge)
+            if want is not None:
+                await self._offer(p, pm, want, value, now)
+
+    def _misplaced(self, o: Offer, p: Position, value: "float | None", book: sig.Book) -> str:
+        """Why an offer should not rest where it does; empty when it should."""
+        if value is None:
+            return "no fresh value"
+        keep = _OFFER_KEEP * self._p.exit_edge
+        if o.price < value + keep - 1e-9:
+            return "worth more held"
+        if o.shares < self._p.min_shares:
+            return ""                               # too few to be posted again: they stay where they are
+        top = sig.exit_ask(value, book, keep)
+        if top is None:
+            return "undercut, worth more held"
+        if top < o.price - 1e-9:
+            return "undercut"
+        if top > o.price + _OFFER_RAISE - 1e-9:
+            return "room above"
+        return "more to sell" if p.shares - o.shares > o.rest + 1.0 else ""
+
+    async def _offer(self, p: Position, pm: PriceMarket, price: float, value: float, now: float) -> None:
+        shares = math.floor(p.shares * 100.0 + 1e-6) / 100.0
+        if shares < self._p.min_shares or now < self._offer_wait.get(p.cid, 0.0):
+            return                                  # too few for an order: held
+        tick = self._tick(pm)
+        if not await self._ready(pm, now):
+            self._offer_wait[p.cid] = now + _RETRY_S
+            return
+        if abs(self._tick(pm) - tick) > 1e-12:
+            return                                  # priced on a stale tick: again next poll
+        if self._dry_run:
+            logger.info("OptionsGuard | would offer %.2f %s @ %.3f (value %.3f) | %s", shares, p.side, price,
+                        value, p.title[:56])
+            self._offer_wait[p.cid] = now + _RETRY_S
+            return
+        read = getattr(self._client, "share_balance", None)
+        held = await read(p.token) if callable(read) else None
+        if held is not None and held + _SHARE_EPS < shares:
+            if now - self._moved_at < 2.0 * _CASH_SETTLE_S:
+                return                              # a purchase reaches the chain some seconds after it matched
+            shares = math.floor(held * 100.0 + 1e-6) / 100.0
+            if shares < self._p.min_shares:
+                return
+        try:
+            resp = await self._client.post_maker_order(token_id=p.token, side="SELL", desired_price=price,
+                                                       size=shares)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("OptionsGuard | offer failed on %s: %s", p.title[:48], exc)
+            self._offer_wait[p.cid] = now + _RETRY_S
+            return
+        oid = str((resp or {}).get("order_id") or (resp or {}).get("orderID") or "").lower()
+        if not oid:
+            logger.warning("OptionsGuard | offer refused on %s: %s", p.title[:48], resp)
+            self._offer_wait[p.cid] = now + _RETRY_S
+            return
+        placed = float((resp or {}).get("price") or price)
+        self._offers[p.cid] = Offer(oid=oid, cid=p.cid, side=p.side, price=placed, shares=shares,
+                                    rest=p.shares - shares, posted=now)
+        self._orders[oid] = {"cid": p.cid, "side": p.side, "token": p.token, "price": placed, "action": "SELL",
+                             "posted": now}
+        logger.info("OptionsGuard | offer %.2f %s @ %.3f resting (value %.3f, paid %.3f) | %s", shares, p.side,
+                    placed, value, p.avg_cost, p.title[:56])
+        self._save()
+
+    def _drop_offer(self, cid: str, now: float) -> None:
+        o = self._offers.pop(cid, None)
+        if o is not None and o.oid in self._orders:
+            self._orders[o.oid]["retired"] = now
+
+    async def _cancel_offer(self, o: Offer, why: str, now: float) -> bool:
+        """Whether the shares are free to be offered again. False too when it was matched first: the fill is read next poll."""
+        try:
+            resp = await self._client.cancel_order(o.oid)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("OptionsGuard | could not cancel the offer %s: %s", o.oid[:14], exc)
+            return False
+        self._drop_offer(o.cid, now)
+        logger.info("OptionsGuard | offer cancelled (%s): %.2f %s @ %.3f", why, o.shares, o.side, o.price)
+        return o.oid in {str(x).lower() for x in (resp or {}).get("canceled") or []}
+
+    async def _offer_filled(self, oid: str, row: dict, shares: float, price: float, now: float) -> None:
+        cid = row["cid"]
+        o, p = self._offers.get(cid), self._positions.get(cid)
+        if o is not None and o.oid == oid:
+            o.shares -= shares
+            if o.shares < _SHARE_EPS:
+                self._drop_offer(cid, now)
+        if p is None:
+            logger.warning("OptionsGuard | %.2f %s sold @ %.3f, but no position is on the books (%s)", shares,
+                           row.get("side"), price, cid[:14])
+            return
+        sold = min(shares, p.shares)
+        basis = sold * p.avg_cost
+        realised = round(sold * price - basis, 6)   # a maker pays no fee
+        p.cost -= basis
+        p.shares -= sold
+        p.realised += realised
+        self._wallet_moved(now)
+        logger.info("OptionsGuard | offer filled: sold %.2f %s @ %.3f, %+.4f USDC | %s", sold, p.side, price,
+                    realised, p.title[:56])
+        await self._say(f"📉 OPTIONS — sold {sold:.2f} {p.side} @ {price:.3f}, {realised:+.4f} USDC "
+                        f"(our offer)\n  {p.title[:64]}")
+        if p.shares < 0.01:
+            self._close(p, now, "own offer")
+        self._book(realised)
+
     async def _resolve(self, now: float) -> None:
         for cid, p in list(self._positions.items()):
             if now < p.expiry + OPTIONS_RESOLVE_AFTER_S or now < self._next_resolve.get(cid, 0.0):
@@ -761,6 +997,7 @@ class OptionsValueGuard:
         self._closed.append({"title": p.title, "side": p.side, "mode": p.mode, "opened": p.opened,
                              "closed": now, "realised": p.realised, "why": why})
         self._positions.pop(p.cid, None)
+        self._drop_offer(p.cid, now)
         self._marks.pop(p.cid, None)
         self._cooldown[p.cid] = now + OPTIONS_REENTRY_S
 
@@ -843,10 +1080,16 @@ class OptionsValueGuard:
                 dirn = sig.direction(pm.kind, e.side, pm.lo, pm.hi, fwd)
                 room = sig.room_usdc(self._exposures(), pm.coin, dirn, pm.expiry_ts, params)
                 shares = sig.size_shares(e, bank, params, room)
+                if self._p.max_lean_usdc > 0.0 and shares > 0.0:
+                    each = self._lean_of(pm, surfaces, now) * (1.0 if e.side == "YES" else -1.0)
+                    shares = min(shares, sig.lean_room_shares(self.lean(), each, self._p.max_lean_usdc))
+                    shares = math.floor(shares * 100.0) / 100.0
+                    if shares < self._p.min_shares:
+                        continue
                 if e.mode == "taker":
                     avail = yes.ask_size if e.side == "YES" else yes.bid_size
                     shares = min(shares, math.floor(avail * 100.0) / 100.0)
-                    if shares < self._p.min_shares:
+                    if shares < self._p.min_shares or shares * e.price < self._p.min_taker_usdc:
                         continue
                     if await self._take(pm, meta, e, shares, dirn, now):
                         break
@@ -943,7 +1186,7 @@ class OptionsValueGuard:
             logger.warning("OptionsGuard | STOPPED: %s | %d position(s) still held", self._stopped,
                            len(self._positions))
             await self._say(f"⚠️ OPTIONS STOPPED — {self._stopped}\n  bids cancelled, nothing new opens; "
-                            f"{len(self._positions)} position(s) still held and exited on the rules.",
+                            f"{len(self._positions)} position(s) still held; they are sold or settled as before.",
                             kind="critical")
 
     async def _say(self, text: str, *, kind: str = "trade") -> None:

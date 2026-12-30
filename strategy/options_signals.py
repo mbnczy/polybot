@@ -3,8 +3,9 @@ strategy/options_signals.py
 ───────────────────────────
 The trading rules of the options fair-value module (spec E1) as pure functions:
 entry edges for YES and NO, as maker and as taker; the maker limit price;
-fractional-Kelly sizing; the per-underlying direction cap; requoting; and the
-mean-reversion exit.
+fractional-Kelly sizing; the per-underlying direction cap and the cap on what a
+1 % move may cost the whole book; requoting; and the exits: the mean-reversion
+rules that sell into the bid, or only our own offers above a token's value.
 
 The shadow study (scripts/options_shadow_study.py) runs exactly these rules on
 recorded books, so what it reports is what a guard built on them would have done.
@@ -43,6 +44,7 @@ def _env(name: str, default: float) -> float:
 
 # What a position does inside the last min_time_to_end_h (exit_decision).
 END_MODES = ("coinflip", "hold", "rules")
+EXIT_MODES = ("taker", "maker")
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,10 @@ class Params:
     min_taker_usdc:     float = 1.0     # the exchange's minimum marketable BUY
     end_mode:           str = "coinflip"  # OPTIONS_END_MODE, inside min_time_to_end_h: see exit_decision
     maker_ticks:        int = 1         # OPTIONS_MAKER_TICKS: a maker bid this many ticks over the best bid
+    exit_mode:          str = "taker"   # OPTIONS_EXIT_MODE: "taker" sells into the bid (exit_decision); "maker" only offers (exit_ask)
+    exit_edge:          float = 0.01    # OPTIONS_EXIT_EDGE: an offer is made this much or more over the token's value
+    fair_weight:        float = 0.67    # OPTIONS_FAIR_WEIGHT: P_Q's weight against the book's mid in that value
+    max_lean_usdc:      float = 0.0     # OPTIONS_MAX_LEAN_USDC: most the whole book may lose on a 1 % move; 0 = no cap
 
     @classmethod
     def from_env(cls) -> "Params":
@@ -74,8 +80,15 @@ class Params:
         end_mode = os.environ.get("OPTIONS_END_MODE", d.end_mode).strip().lower() or d.end_mode
         if end_mode not in END_MODES:
             raise ValueError(f"OPTIONS_END_MODE={end_mode!r}: one of {', '.join(END_MODES)}")
+        exit_mode = os.environ.get("OPTIONS_EXIT_MODE", d.exit_mode).strip().lower() or d.exit_mode
+        if exit_mode not in EXIT_MODES:
+            raise ValueError(f"OPTIONS_EXIT_MODE={exit_mode!r}: one of {', '.join(EXIT_MODES)}")
         return cls(
             end_mode=end_mode,
+            exit_mode=exit_mode,
+            exit_edge=_env("OPTIONS_EXIT_EDGE", d.exit_edge),
+            fair_weight=min(1.0, max(0.0, _env("OPTIONS_FAIR_WEIGHT", d.fair_weight))),
+            max_lean_usdc=max(0.0, _env("OPTIONS_MAX_LEAN_USDC", d.max_lean_usdc)),
             maker_ticks=max(1, int(_env("OPTIONS_MAKER_TICKS", d.maker_ticks))),
             min_edge_maker=_env("OPTIONS_MIN_EDGE_MAKER", d.min_edge_maker),
             min_edge_taker=_env("OPTIONS_MIN_EDGE_TAKER", d.min_edge_taker),
@@ -292,6 +305,42 @@ def room_usdc(open_positions: Iterable[Exposure], coin: str, dirn: int, expiry_t
     return max(0.0, min(params.max_underlying_usdc - same_dir, params.budget_usdc - total))
 
 
+# The coins move together, the others somewhat further than BTC.
+LEAN_BETA: dict[str, float] = {"BTC": 1.0}
+_LEAN_BETA_OTHER = 1.15
+
+
+def lean_per_share(coin: str, lo: "float | None", hi: "float | None", forward: float, atm_iv: float,
+                   hours_left: float) -> float:
+    """
+    USDC a YES share gains when the market rises 1 %: the digital's dP/dlnS at its
+    expiry's at-the-money vol. Against P_Q's own moves on 2026-12-06..30 it was
+    right to 2-4 % (r2 0.91). The last quarter of an hour counts as one, or the
+    number would run off to infinity at the strike.
+    """
+    if forward <= 0.0 or atm_iv <= 0.0:
+        return 0.0
+    s = atm_iv * math.sqrt(max(hours_left, 0.25) / 24.0 / 365.0)
+    slope = 0.0
+    for strike, sign in ((lo, 1.0), (hi, -1.0)):
+        if strike:
+            d2 = math.log(forward / strike) / s - 0.5 * s
+            slope += sign * math.exp(-0.5 * d2 * d2) / math.sqrt(2.0 * math.pi) / s
+    return 0.01 * slope * LEAN_BETA.get(coin, _LEAN_BETA_OTHER)
+
+
+def lean_room_shares(lean: float, per_share: float, cap: float) -> float:
+    """
+    How many more shares, each adding `per_share` to the book's lean, keep it
+    within +-cap. A bet that leans against the book has the more room: through
+    zero and up to the cap on the other side.
+    """
+    if abs(per_share) < _EPS:
+        return math.inf
+    room = cap - abs(lean) if lean * per_share >= 0.0 else cap + abs(lean)
+    return max(0.0, room) / abs(per_share)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Requote and exit
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -348,3 +397,30 @@ def exit_decision(entry_cost: float, entry_edge: float, p_win_now: float,
     if bid_now >= p_win_now:
         return ExitCall(True, "fair-reached" if gain >= 0 else "ev-negative")
     return ExitCall(False, "")
+
+
+def token_value(p_win: float, book: Book, weight: float) -> "float | None":
+    """
+    What a token held is worth: `weight` x P_Q and the rest the mid of its own
+    book. Where the two disagreed on 2026-12-06..30, P_Q was right by 0.67 +- 0.16
+    of the gap (every half hour, delta-hedged to the settlement, 47 coin-days).
+    """
+    if book.bid is None or book.ask is None:
+        return None
+    return weight * p_win + (1.0 - weight) * 0.5 * (book.bid + book.ask)
+
+
+def exit_ask(value: float, book: Book, min_edge: float) -> "float | None":
+    """
+    The price to offer a token held at: alone at the best ask, a tick under it;
+    None when that is under value + min_edge or would meet the bid. Selling into
+    the bid instead gave back 4.5 c a share in the live trades of 2026-12-13..25,
+    nearly all that buying had gained; what nobody takes is held to resolution,
+    which costs nothing. `book` must be without our own offer.
+    """
+    if book.ask is None:
+        return None
+    price = round(book.ask - (book.tick or 0.001), 6)
+    if book.bid is not None and price <= book.bid + _EPS:
+        return None
+    return price if price >= value + min_edge - _EPS else None
